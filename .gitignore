@@ -24,7 +24,8 @@ frontend/android/local.properties
 frontend/android/app/build/
 frontend/android/.gradle/
 frontend/android/build/
-dist-apk/
+dist-apk/*
+!dist-apk/*.apk
 src/DTeacher.Api/wwwroot/
 
 # IDE / OS
