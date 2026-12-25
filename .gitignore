@@ -1,0 +1,33 @@
+# 环境变量与密钥（切勿提交）
+.env
+.env.*
+!.env.example
+
+# 本地数据库
+data/*.db
+data/*.db-*
+*.sqlite3
+
+# .NET / C#
+bin/
+obj/
+.vs/
+*.user
+*.suo
+TestResults/
+
+# Node / Frontend
+node_modules/
+frontend/dist/
+frontend/dist-mobile/
+frontend/android/local.properties
+frontend/android/app/build/
+frontend/android/.gradle/
+frontend/android/build/
+dist-apk/
+src/DTeacher.Api/wwwroot/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store

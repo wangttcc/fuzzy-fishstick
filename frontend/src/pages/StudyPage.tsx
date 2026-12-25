@@ -1,0 +1,972 @@
+import { useEffect, useRef, useState } from 'react'
+import { useNavigate, useParams } from 'react-router-dom'
+import {
+  ArrowLeft,
+  Lightbulb,
+  Send,
+  Mic,
+  MicOff,
+  CheckCircle2,
+  XCircle,
+  AlertCircle,
+  MessageSquare,
+  Sparkles,
+  ChevronDown,
+  ChevronUp,
+  Eye,
+} from 'lucide-react'
+import { api, streamFollowup } from '../api/client'
+import type { AnswerResponse, ChatMessage, SessionNextResponse } from '../types'
+import { getModuleView } from '../modules/registry'
+import { WhaleProgressBar } from '../components/WhaleProgressBar'
+import { useCompanion } from '../context/CompanionContext'
+
+const QUIZ_TYPE_LABELS: Record<string, string> = {
+  OpenQa: '问答判分',
+  Flashcard: '闪卡速记',
+  Feynman: '费曼讲解',
+  Spell: '拼写默写',
+  Complexity: '复杂度快答',
+  CodeRecall: '代码默写',
+}
+
+const ratingButtons = [
+  { rating: 1, label: '忘了', desc: 'Again', bg: 'var(--danger-soft)', color: 'var(--danger)' },
+  { rating: 2, label: '困难', desc: 'Hard', bg: 'var(--warn-soft)', color: 'var(--warn)' },
+  { rating: 3, label: '良好', desc: 'Good', bg: 'var(--success-soft)', color: 'var(--success)' },
+  { rating: 4, label: '简单', desc: 'Easy', bg: 'var(--accent-soft)', color: 'var(--accent)' },
+]
+
+interface StudyDraft {
+  itemId: string
+  activeQuizType: string
+  answer: string
+  hints: string[]
+  hintUsedCount: number
+  evalRes: AnswerResponse | null
+  revealedRef: Record<string, any> | null
+  revealedSuggested: number
+  showRef: boolean
+  followupOpen: boolean
+  followupInput: string
+  followupHistory: ChatMessage[]
+  useReasoner: boolean
+}
+
+function getStudyDraftKey(sessionId: string): string {
+  return `dteacher_study_draft:${sessionId}`
+}
+
+function readStudyDraft(sessionId: string): StudyDraft | null {
+  try {
+    const raw = sessionStorage.getItem(getStudyDraftKey(sessionId))
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as Partial<StudyDraft>
+    if (!parsed || typeof parsed.itemId !== 'string' || typeof parsed.activeQuizType !== 'string') {
+      return null
+    }
+    return {
+      itemId: parsed.itemId,
+      activeQuizType: parsed.activeQuizType,
+      answer: typeof parsed.answer === 'string' ? parsed.answer : '',
+      hints: Array.isArray(parsed.hints) ? parsed.hints.filter((h): h is string => typeof h === 'string') : [],
+      hintUsedCount: typeof parsed.hintUsedCount === 'number' ? parsed.hintUsedCount : 0,
+      evalRes: parsed.evalRes ?? null,
+      revealedRef: parsed.revealedRef ?? null,
+      revealedSuggested: typeof parsed.revealedSuggested === 'number' ? parsed.revealedSuggested : 3,
+      showRef: Boolean(parsed.showRef),
+      followupOpen: Boolean(parsed.followupOpen),
+      followupInput: typeof parsed.followupInput === 'string' ? parsed.followupInput : '',
+      followupHistory: Array.isArray(parsed.followupHistory) ? parsed.followupHistory : [],
+      useReasoner: Boolean(parsed.useReasoner),
+    }
+  } catch {
+    return null
+  }
+}
+
+function writeStudyDraft(sessionId: string, draft: StudyDraft): void {
+  try {
+    sessionStorage.setItem(getStudyDraftKey(sessionId), JSON.stringify(draft))
+  } catch {
+    // ignore storage quota/privacy errors
+  }
+}
+
+function clearStudyDraft(sessionId: string): void {
+  try {
+    sessionStorage.removeItem(getStudyDraftKey(sessionId))
+  } catch {
+    // ignore
+  }
+}
+
+export function StudyPage() {
+  const { sessionId } = useParams<{ sessionId: string }>()
+  const navigate = useNavigate()
+  const { triggerCorrect, triggerWrong, incrementTodayCompleted } = useCompanion()
+
+  const [data, setData] = useState<SessionNextResponse | null>(null)
+  const [answer, setAnswer] = useState('')
+  const [hints, setHints] = useState<string[]>([])
+  const [hintUsedCount, setHintUsedCount] = useState(0)
+  const [evalRes, setEvalRes] = useState<AnswerResponse | null>(null)
+  const [revealedRef, setRevealedRef] = useState<Record<string, any> | null>(null)
+  const [revealedSuggested, setRevealedSuggested] = useState<number>(3)
+  const [showRef, setShowRef] = useState(false)
+  const [submitting, setSubmitting] = useState(false)
+  const [switchingQuizType, setSwitchingQuizType] = useState(false)
+  const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+
+  // Follow-up streaming state
+  const [followupOpen, setFollowupOpen] = useState(false)
+  const [followupInput, setFollowupInput] = useState('')
+  const [followupHistory, setFollowupHistory] = useState<ChatMessage[]>([])
+  const [streaming, setStreaming] = useState(false)
+  const [useReasoner, setUseReasoner] = useState(false)
+  const streamAbortRef = useRef<AbortController | null>(null)
+  const requestSeqRef = useRef(0)
+
+  // Voice dictation
+  const [listening, setListening] = useState(false)
+  const recognitionRef = useRef<any>(null)
+  const startTimeRef = useRef<number>(Date.now())
+
+  function stopVoice() {
+    const rec = recognitionRef.current
+    recognitionRef.current = null
+    if (rec) {
+      try {
+        rec.stop()
+      } catch {
+        // ignore
+      }
+    }
+    setListening(false)
+  }
+
+  function resetQuestionState() {
+    streamAbortRef.current?.abort()
+    streamAbortRef.current = null
+    stopVoice()
+    setAnswer('')
+    setHints([])
+    setHintUsedCount(0)
+    setEvalRes(null)
+    setRevealedRef(null)
+    setRevealedSuggested(3)
+    setShowRef(false)
+    setFollowupHistory([])
+    setFollowupOpen(false)
+    setFollowupInput('')
+    setStreaming(false)
+    startTimeRef.current = Date.now()
+  }
+
+  async function loadNext(options?: { restoreDraft?: boolean }) {
+    if (!sessionId) return
+    const seq = ++requestSeqRef.current
+    try {
+      setError('')
+      const savedDraft = options?.restoreDraft ? readStudyDraft(sessionId) : null
+      let next = await api.getNextQuestion(sessionId, savedDraft?.activeQuizType)
+      if (seq !== requestSeqRef.current) return
+
+      if (savedDraft && !next.done && next.item && next.item.id !== savedDraft.itemId) {
+        clearStudyDraft(sessionId)
+        next = await api.getNextQuestion(sessionId)
+        if (seq !== requestSeqRef.current) return
+      }
+
+      if (next.done) {
+        clearStudyDraft(sessionId)
+        try {
+          sessionStorage.removeItem('dteacher_last_session_id')
+        } catch {
+          // ignore
+        }
+        resetQuestionState()
+        setData(next)
+        return
+      }
+
+      try {
+        sessionStorage.setItem('dteacher_last_session_id', sessionId)
+      } catch {
+        // ignore
+      }
+
+      if (savedDraft && next.item && savedDraft.itemId === next.item.id) {
+        streamAbortRef.current?.abort()
+        streamAbortRef.current = null
+        stopVoice()
+        setAnswer(savedDraft.answer)
+        setHints(savedDraft.hints)
+        setHintUsedCount(savedDraft.hintUsedCount)
+        setEvalRes(savedDraft.evalRes)
+        setRevealedRef(savedDraft.revealedRef)
+        setRevealedSuggested(savedDraft.revealedSuggested)
+        setShowRef(savedDraft.showRef)
+        setFollowupOpen(savedDraft.followupOpen)
+        setFollowupInput(savedDraft.followupInput)
+        setFollowupHistory(savedDraft.followupHistory)
+        setUseReasoner(savedDraft.useReasoner)
+        setStreaming(false)
+        startTimeRef.current = Date.now()
+        setData(next)
+        return
+      }
+
+      resetQuestionState()
+      setData(next)
+    } catch (e: any) {
+      if (seq !== requestSeqRef.current) return
+      setError(e.message ?? '加载题目失败')
+    }
+  }
+
+  async function handleSwitchQuizType(nextQuizType: string) {
+    if (
+      !sessionId ||
+      !data?.item ||
+      evalRes ||
+      revealedRef ||
+      submitting ||
+      switchingQuizType ||
+      nextQuizType === data.item.activeQuizType
+    ) {
+      return
+    }
+    const seq = ++requestSeqRef.current
+    const currentItemId = data.item.id
+    try {
+      setSwitchingQuizType(true)
+      setError('')
+      const next = await api.getNextQuestion(sessionId, nextQuizType)
+      if (seq !== requestSeqRef.current) return
+
+      if (!next.done && next.item?.id === currentItemId) {
+        // Keep answer, hints, hintUsedCount, startTimeRef, and followupInput intact
+        setData(next)
+      } else {
+        if (next.done) clearStudyDraft(sessionId)
+        resetQuestionState()
+        setData(next)
+      }
+    } catch (e: any) {
+      if (seq !== requestSeqRef.current) return
+      setError(e.message ?? '切换题型失败')
+    } finally {
+      if (seq === requestSeqRef.current) {
+        setSwitchingQuizType(false)
+      }
+    }
+  }
+
+  useEffect(() => {
+    loadNext({ restoreDraft: true })
+    return () => {
+      requestSeqRef.current++
+      streamAbortRef.current?.abort()
+      stopVoice()
+    }
+  }, [sessionId])
+
+  useEffect(() => {
+    if (!sessionId || !data || data.done || !data.item || streaming) return
+    writeStudyDraft(sessionId, {
+      itemId: data.item.id,
+      activeQuizType: data.item.activeQuizType,
+      answer,
+      hints,
+      hintUsedCount,
+      evalRes,
+      revealedRef,
+      revealedSuggested,
+      showRef,
+      followupOpen,
+      followupInput,
+      followupHistory,
+      useReasoner,
+    })
+  }, [
+    sessionId,
+    data,
+    streaming,
+    answer,
+    hints,
+    hintUsedCount,
+    evalRes,
+    revealedRef,
+    revealedSuggested,
+    showRef,
+    followupOpen,
+    followupInput,
+    followupHistory,
+    useReasoner,
+  ])
+
+  useEffect(() => {
+    if (!notice) return
+    const t = window.setTimeout(() => setNotice(''), 2200)
+    return () => window.clearTimeout(t)
+  }, [notice])
+
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if (submitting || !data?.item) return
+      const tag = (e.target as HTMLElement)?.tagName
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return
+      const isRevealed = Boolean(evalRes || revealedRef)
+      if (!isRevealed && data.item.activeQuizType === 'Flashcard' && e.code === 'Space') {
+        e.preventDefault()
+        void handleReveal(3)
+        return
+      }
+      if (isRevealed && ['1', '2', '3', '4'].includes(e.key)) {
+        e.preventDefault()
+        handleRate(Number(e.key))
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [evalRes, revealedRef, submitting, data, answer, hintUsedCount, followupHistory])
+
+  async function handleHint() {
+    if (!sessionId || !data?.item) return
+    const nextLevel = Math.min(3, hints.length + 1)
+    try {
+      const res = await api.requestHint(sessionId, data.item.id, nextLevel)
+      setHints((prev) => [...prev, res.hint])
+      setHintUsedCount(res.hintUsedCount)
+      triggerWrong(res.hint)
+    } catch (e: any) {
+      setError(e.message ?? '获取提示失败')
+    }
+  }
+
+  async function handleSubmit() {
+    if (!sessionId || !data?.item) return
+    try {
+      setSubmitting(true)
+      setError('')
+      const durationMs = Date.now() - startTimeRef.current
+      const res = await api.submitAnswer(sessionId, {
+        itemId: data.item.id,
+        quizType: data.item.activeQuizType,
+        answer,
+        hintUsedCount,
+        durationMs,
+      })
+      setEvalRes(res)
+      if (res.evaluation.isSelfEvalFallback) {
+        setShowRef(true)
+      } else if (res.evaluation.verdict === 'correct') {
+        triggerCorrect()
+      } else {
+        triggerWrong(res.evaluation.missedPoints?.[0] ?? res.evaluation.feedback)
+      }
+    } catch (e: any) {
+      setError(e.message ?? '判分失败')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  async function handleReveal(defaultSuggested: number) {
+    if (!sessionId || !data?.item || submitting) return
+    try {
+      setSubmitting(true)
+      setError('')
+      const res = await api.revealAnswer(sessionId, data.item.id)
+      setRevealedRef(res.referencePayload ?? {})
+      setRevealedSuggested(defaultSuggested)
+      setShowRef(true)
+    } catch (e: any) {
+      setError(e.message ?? '获取参考答案失败')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  async function handleRate(finalRating: number) {
+    if (!sessionId || !data?.item || submitting) return
+    try {
+      setSubmitting(true)
+      const durationMs = Date.now() - startTimeRef.current
+      const res = await api.confirmRating(sessionId, {
+        itemId: data.item.id,
+        quizType: data.item.activeQuizType,
+        promptSnapshot: JSON.stringify(data.quiz ?? {}),
+        userAnswer: answer,
+        hintUsedCount,
+        evaluation: evalRes?.evaluation ?? null,
+        followupHistory,
+        finalRating,
+        durationMs,
+        requeueOnAgain: finalRating === 1,
+      })
+      if (!evalRes || evalRes.evaluation.isSelfEvalFallback) {
+        if (finalRating >= 3) triggerCorrect()
+        else triggerWrong()
+      }
+      if (res.requeued) {
+        setNotice('已加入本轮末尾再巩固一次')
+      }
+      clearStudyDraft(sessionId)
+      incrementTodayCompleted()
+      await loadNext({ restoreDraft: false })
+    } catch (e: any) {
+      setError(e.message ?? '保存评级失败')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  async function handleFollowup() {
+    if (!sessionId || !data?.item || (!evalRes && !revealedRef) || !followupInput.trim() || streaming) return
+    const msg = followupInput.trim()
+    setFollowupInput('')
+    setFollowupOpen(true)
+
+    const evalForFollowup = evalRes?.evaluation ?? {
+      score: 0,
+      verdict: 'incorrect' as const,
+      matchedPoints: [],
+      missedPoints: [],
+      feedback: '用户直接查看了参考答案，请解答追问。',
+      suggestedRating: revealedSuggested,
+      usedLlm: false,
+      isSelfEvalFallback: true,
+    }
+
+    const prevHistory = followupHistory
+    setFollowupHistory([...prevHistory, { role: 'user', content: msg }, { role: 'assistant', content: '' }])
+    setStreaming(true)
+
+    const ac = new AbortController()
+    streamAbortRef.current = ac
+    let receivedDelta = false
+
+    try {
+      await streamFollowup(
+        sessionId,
+        {
+          itemId: data.item.id,
+          userAnswer: answer,
+          evaluation: evalForFollowup,
+          history: prevHistory,
+          message: msg,
+          useReasoner,
+        },
+        (delta) => {
+          receivedDelta = true
+          setFollowupHistory((cur) => {
+            const copy = [...cur]
+            const last = copy[copy.length - 1]
+            if (last && last.role === 'assistant') {
+              copy[copy.length - 1] = { ...last, content: last.content + delta }
+            }
+            return copy
+          })
+        },
+        ac.signal
+      )
+    } catch (e: any) {
+      if (e.name !== 'AbortError') {
+        if (!receivedDelta) {
+          setFollowupHistory(prevHistory)
+          setFollowupInput((cur) => (cur.trim() ? cur : msg))
+        }
+        setError(e.message ?? '追问失败')
+      }
+    } finally {
+      setStreaming(false)
+    }
+  }
+
+  function toggleVoice() {
+    const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition
+    if (!SR) {
+      setError('当前浏览器不支持语音输入（Web Speech API）。')
+      return
+    }
+    if (listening) {
+      stopVoice()
+      return
+    }
+    const rec = new SR()
+    recognitionRef.current = rec
+    rec.lang = data?.item?.moduleType === 'vocab' ? 'en-US' : 'zh-CN'
+    rec.interimResults = false
+    rec.onresult = (ev: any) => {
+      if (recognitionRef.current !== rec) return
+      const text = ev.results?.[0]?.[0]?.transcript ?? ''
+      if (text) setAnswer((prev) => (prev ? `${prev} ${text}` : text))
+    }
+    rec.onend = () => {
+      if (recognitionRef.current !== rec) return
+      recognitionRef.current = null
+      setListening(false)
+    }
+    rec.onerror = () => {
+      if (recognitionRef.current !== rec) return
+      recognitionRef.current = null
+      setListening(false)
+    }
+    setListening(true)
+    rec.start()
+  }
+
+  if (!data) {
+    return (
+      <div className="py-16 text-center text-sm" style={{ color: 'var(--text-secondary)' }}>
+        {error || '正在加载抽查题目...'}
+      </div>
+    )
+  }
+
+  if (data.done) {
+    return (
+      <div className="max-w-lg mx-auto py-12 text-center space-y-5 dt-panel p-6">
+        <div
+          className="w-16 h-16 mx-auto flex items-center justify-center"
+          style={{
+            backgroundColor: 'var(--success-soft)',
+            color: 'var(--success)',
+            border: 'var(--border-width) solid var(--border-color)',
+            borderRadius: 'var(--radius-card)',
+          }}
+        >
+          <CheckCircle2 className="w-9 h-9" />
+        </div>
+        <h1 className="text-2xl font-extrabold dt-heading">本轮抽查已完成！</h1>
+        <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
+          已完成 <b style={{ color: 'var(--text-primary)' }}>{data.completedCount}</b> / {data.totalCount} 道知识点，FSRS 复习计划已更新。
+        </p>
+        <button
+          type="button"
+          onClick={() => navigate('/')}
+          className="dt-btn-primary px-5 py-2.5 text-sm"
+        >
+          返回仪表盘
+        </button>
+      </div>
+    )
+  }
+
+  const item = data.item!
+  const { QuizView, ReferenceView } = getModuleView(item.moduleType)
+  const isRevealed = Boolean(evalRes || revealedRef)
+  const activeReferencePayload = evalRes?.referencePayload ?? revealedRef ?? {}
+  const suggested = evalRes?.evaluation.suggestedRating ?? revealedSuggested
+
+  return (
+    <div className="max-w-3xl mx-auto space-y-4 md:space-y-5">
+      {/* Top progress bar */}
+      <div className="dt-panel p-3.5 md:p-4 flex items-center gap-3 md:gap-4">
+        <button
+          type="button"
+          onClick={() => navigate('/')}
+          className="dt-btn-secondary inline-flex items-center gap-1 px-2.5 py-1.5 text-xs shrink-0"
+        >
+          <ArrowLeft className="w-3.5 h-3.5" />
+          返回
+        </button>
+        <div className="flex-1 min-w-0">
+          <WhaleProgressBar label="本次进度" value={data.completedCount} max={data.totalCount} />
+        </div>
+      </div>
+
+      {notice && (
+        <div
+          className="dt-panel px-3 py-2 text-xs font-semibold text-center"
+          style={{ backgroundColor: 'var(--accent-soft)', color: 'var(--accent)' }}
+        >
+          {notice}
+        </div>
+      )}
+
+      {error && (
+        <div
+          className="dt-panel p-3 text-sm"
+          style={{ backgroundColor: 'var(--danger-soft)', color: 'var(--danger)' }}
+        >
+          {error}
+        </div>
+      )}
+
+      {/* Question Card */}
+      <div className="dt-panel p-4 md:p-6 space-y-4 md:space-y-5">
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b"
+          style={{ borderColor: 'var(--border-color)' }}
+        >
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="font-semibold" style={{ color: 'var(--text-secondary)' }}>
+              {item.deckName}
+            </span>
+            {item.lapses > 0 && (
+              <span
+                className="px-2 py-0.5 font-bold"
+                style={{
+                  backgroundColor: 'var(--danger-soft)',
+                  color: 'var(--danger)',
+                  border: '1px solid var(--border-color)',
+                  borderRadius: 'var(--radius-btn)',
+                }}
+              >
+                遗忘 {item.lapses} 次
+              </span>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {item.supportedQuizTypes.map((qt) => {
+              const active = qt === item.activeQuizType
+              return (
+                <button
+                  key={qt}
+                  type="button"
+                  disabled={isRevealed || switchingQuizType || submitting}
+                  onClick={() => handleSwitchQuizType(qt)}
+                  className={`${active ? 'dt-btn-primary' : 'dt-btn-secondary'} px-2.5 py-1 text-xs font-bold`}
+                  style={{ boxShadow: active ? '2px 2px 0 var(--border-color)' : 'none' }}
+                >
+                  {QUIZ_TYPE_LABELS[qt] ?? qt}
+                </button>
+              )
+            })}
+          </div>
+        </div>
+
+        <QuizView quiz={data.quiz ?? {}} activeQuizType={item.activeQuizType} />
+
+        {/* Hints */}
+        {hints.length > 0 && (
+          <div className="space-y-2">
+            {hints.map((h, i) => (
+              <div
+                key={i}
+                className="p-3 text-sm flex gap-2"
+                style={{
+                  backgroundColor: 'var(--warn-soft)',
+                  color: 'var(--text-primary)',
+                  border: '1.5px solid var(--border-color)',
+                  borderRadius: 'var(--radius-btn)',
+                }}
+              >
+                <Lightbulb className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--warn)' }} />
+                <span><b>提示 {i + 1}：</b>{h}</span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Answer Input / Flashcard Flip */}
+        {!isRevealed && item.activeQuizType === 'Flashcard' && (
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+            <button
+              type="button"
+              disabled={hints.length >= 3}
+              onClick={handleHint}
+              className="dt-btn-secondary inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold"
+              style={{
+                backgroundColor: 'var(--warn-soft)',
+                color: 'var(--warn)',
+                boxShadow: 'none',
+              }}
+            >
+              <Lightbulb className="w-3.5 h-3.5" />
+              提示 ({hints.length}/3)
+            </button>
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() => handleReveal(3)}
+              className="dt-btn-primary inline-flex items-center gap-1.5 px-6 py-2.5 text-sm"
+            >
+              <Eye className="w-4 h-4" />
+              翻面看答案
+            </button>
+          </div>
+        )}
+
+        {!isRevealed && item.activeQuizType !== 'Flashcard' && (
+          <div className="space-y-3 pt-1">
+            <textarea
+              value={answer}
+              onChange={(e) => setAnswer(e.target.value)}
+              onKeyDown={(e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') handleSubmit()
+              }}
+              rows={item.moduleType === 'vocab' && item.activeQuizType === 'Spell' ? 2 : 4}
+              placeholder={
+                item.moduleType === 'vocab' && item.activeQuizType === 'Spell'
+                  ? '输入英文单词拼写...'
+                  : '输入你的理解、核心要点或代码（Ctrl+Enter 提交判分）...'
+              }
+              className={`dt-input w-full px-3.5 py-2.5 text-sm ${
+                item.activeQuizType === 'CodeRecall' ? 'font-mono' : ''
+              }`}
+            />
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={hints.length >= 3}
+                  onClick={handleHint}
+                  className="dt-btn-secondary inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold"
+                  style={{
+                    backgroundColor: 'var(--warn-soft)',
+                    color: 'var(--warn)',
+                    boxShadow: 'none',
+                  }}
+                >
+                  <Lightbulb className="w-3.5 h-3.5" />
+                  提示 ({hints.length}/3)
+                </button>
+                <button
+                  type="button"
+                  onClick={toggleVoice}
+                  className="dt-btn-secondary inline-flex items-center gap-1 px-3 py-2 text-xs font-bold"
+                  style={{
+                    backgroundColor: listening ? 'var(--danger-soft)' : 'var(--bg-surface)',
+                    color: listening ? 'var(--danger)' : 'var(--text-primary)',
+                    boxShadow: 'none',
+                  }}
+                >
+                  {listening ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
+                  {listening ? '录音中' : '口述'}
+                </button>
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => handleReveal(1)}
+                  className="dt-btn-secondary inline-flex items-center gap-1 px-3 py-2 text-xs font-bold"
+                  style={{ boxShadow: 'none' }}
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  直接看答案
+                </button>
+              </div>
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={handleSubmit}
+                className="dt-btn-primary inline-flex items-center gap-1.5 px-5 py-2 text-sm"
+              >
+                <Send className="w-4 h-4" />
+                {submitting ? '判分中...' : '提交判分'}
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Evaluation / Revealed Answer Card */}
+      {isRevealed && (
+        <div className="dt-panel p-4 md:p-6 space-y-4">
+          {evalRes ? (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  {evalRes.evaluation.verdict === 'correct' ? (
+                    <CheckCircle2 className="w-5 h-5" style={{ color: 'var(--success)' }} />
+                  ) : evalRes.evaluation.verdict === 'partial' ? (
+                    <AlertCircle className="w-5 h-5" style={{ color: 'var(--warn)' }} />
+                  ) : (
+                    <XCircle className="w-5 h-5" style={{ color: 'var(--danger)' }} />
+                  )}
+                  <span className="font-extrabold text-lg dt-heading">
+                    得分 {Math.round(evalRes.evaluation.score * 100)} 分
+                  </span>
+                </div>
+                <span className="text-xs" style={{ color: 'var(--text-secondary)' }}>
+                  建议：<b style={{ color: 'var(--text-primary)' }}>{ratingButtons.find((b) => b.rating === suggested)?.label}</b>
+                </span>
+              </div>
+
+              <p className="text-sm leading-relaxed whitespace-pre-wrap" style={{ color: 'var(--text-primary)' }}>
+                {evalRes.evaluation.feedback}
+              </p>
+
+              <div className="grid sm:grid-cols-2 gap-3 text-sm">
+                {evalRes.evaluation.matchedPoints.length > 0 && (
+                  <div
+                    className="p-3"
+                    style={{
+                      backgroundColor: 'var(--success-soft)',
+                      border: '1.5px solid var(--border-color)',
+                      borderRadius: 'var(--radius-btn)',
+                    }}
+                  >
+                    <div className="font-bold mb-1" style={{ color: 'var(--success)' }}>命中要点</div>
+                    <ul className="space-y-0.5 list-disc list-inside text-xs" style={{ color: 'var(--text-primary)' }}>
+                      {evalRes.evaluation.matchedPoints.map((p, i) => <li key={i}>{p}</li>)}
+                    </ul>
+                  </div>
+                )}
+                {evalRes.evaluation.missedPoints.length > 0 && (
+                  <div
+                    className="p-3"
+                    style={{
+                      backgroundColor: 'var(--danger-soft)',
+                      border: '1.5px solid var(--border-color)',
+                      borderRadius: 'var(--radius-btn)',
+                    }}
+                  >
+                    <div className="font-bold mb-1" style={{ color: 'var(--danger)' }}>遗漏 / 待补充</div>
+                    <ul className="space-y-0.5 list-disc list-inside text-xs" style={{ color: 'var(--text-primary)' }}>
+                      {evalRes.evaluation.missedPoints.map((p, i) => <li key={i}>{p}</li>)}
+                    </ul>
+                  </div>
+                )}
+              </div>
+
+              {evalRes.evaluation.mnemonic && (
+                <div
+                  className="p-3 text-xs"
+                  style={{
+                    backgroundColor: 'var(--accent-soft)',
+                    color: 'var(--text-primary)',
+                    border: '1.5px solid var(--border-color)',
+                    borderRadius: 'var(--radius-btn)',
+                  }}
+                >
+                  <Sparkles className="w-3.5 h-3.5 inline mr-1" style={{ color: 'var(--accent)' }} />
+                  <b>助记：</b>{evalRes.evaluation.mnemonic}
+                </div>
+              )}
+
+              {/* Reference answer toggle */}
+              <div className="border-t pt-3" style={{ borderColor: 'var(--border-color)' }}>
+                <button
+                  type="button"
+                  onClick={() => setShowRef((v) => !v)}
+                  className="inline-flex items-center gap-1 text-xs font-bold cursor-pointer"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  {showRef ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                  {showRef ? '收起参考答案' : '展开参考答案'}
+                </button>
+                {showRef && (
+                  <div className="mt-3 p-4 dt-panel-alt">
+                    <ReferenceView payload={activeReferencePayload} />
+                  </div>
+                )}
+              </div>
+            </>
+          ) : (
+            <div className="p-4 dt-panel-alt">
+              <ReferenceView payload={activeReferencePayload} />
+            </div>
+          )}
+
+          {/* SSE Follow-up drawer */}
+          <div className="border-t pt-3 space-y-3" style={{ borderColor: 'var(--border-color)' }}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setFollowupOpen((v) => !v)}
+                className="inline-flex items-center gap-1.5 text-xs font-bold cursor-pointer"
+                style={{ color: 'var(--accent)' }}
+              >
+                <MessageSquare className="w-4 h-4" />
+                {followupOpen ? '收起 D老师连环追问' : '向 D老师继续追问（SSE 流式）'}
+              </button>
+              {followupOpen && (
+                <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer" style={{ color: 'var(--text-secondary)' }}>
+                  <input
+                    type="checkbox"
+                    checked={useReasoner}
+                    onChange={(e) => setUseReasoner(e.target.checked)}
+                  />
+                  启用 Reasoner 深度推理
+                </label>
+              )}
+            </div>
+
+            {followupOpen && (
+              <div className="space-y-3">
+                {followupHistory.length > 0 && (
+                  <div className="max-h-64 overflow-y-auto space-y-2 p-3 dt-panel-alt">
+                    {followupHistory.map((m, idx) => (
+                      <div
+                        key={idx}
+                        className={`text-xs leading-relaxed p-2.5 whitespace-pre-wrap ${m.role === 'user' ? 'ml-6' : 'mr-6'}`}
+                        style={{
+                          backgroundColor: m.role === 'user' ? 'var(--accent)' : 'var(--bg-surface)',
+                          color: m.role === 'user' ? 'var(--accent-text)' : 'var(--text-primary)',
+                          border: '1.5px solid var(--border-color)',
+                          borderRadius: 'var(--radius-btn)',
+                        }}
+                      >
+                        {m.content || (streaming ? '思考中...' : '')}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={followupInput}
+                    onChange={(e) => setFollowupInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') handleFollowup()
+                    }}
+                    placeholder="例如：那在高并发下这里会出现什么问题？"
+                    className="dt-input flex-1 min-w-0 px-3 py-2 text-xs"
+                  />
+                  <button
+                    type="button"
+                    disabled={streaming || !followupInput.trim()}
+                    onClick={handleFollowup}
+                    className="dt-btn-primary px-3.5 py-2 text-xs shrink-0"
+                  >
+                    追问
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* FSRS 1-4 Rating Bar */}
+          <div className="border-t pt-4" style={{ borderColor: 'var(--border-color)' }}>
+            <div className="grid grid-cols-4 gap-2">
+              {ratingButtons.map((btn) => {
+                const isSuggested = btn.rating === suggested
+                return (
+                  <button
+                    key={btn.rating}
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => handleRate(btn.rating)}
+                    className="flex flex-col items-center justify-center min-h-[62px] py-2.5 px-1 text-sm font-extrabold transition active:translate-y-0.5 cursor-pointer disabled:opacity-50"
+                    style={{
+                      backgroundColor: btn.bg,
+                      color: btn.color,
+                      border: isSuggested
+                        ? '3px solid var(--accent)'
+                        : 'var(--border-width) solid var(--border-color)',
+                      borderRadius: 'var(--radius-btn)',
+                      boxShadow: isSuggested ? '2px 2px 0 var(--border-color)' : 'none',
+                    }}
+                  >
+                    <span className="leading-tight">
+                      <span className="hidden md:inline">{btn.rating}. </span>
+                      {btn.label}
+                    </span>
+                    <span className="text-[11px] font-semibold opacity-85 mt-1">
+                      {data.intervalPreviews?.[String(btn.rating)] ?? btn.desc}
+                    </span>
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}

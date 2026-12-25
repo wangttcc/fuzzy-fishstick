@@ -1,0 +1,617 @@
+import { useEffect, useMemo, useState } from 'react'
+import { useNavigate, useSearchParams } from 'react-router-dom'
+import {
+  ChevronLeft,
+  ChevronRight,
+  ChevronDown,
+  ChevronUp,
+  Shuffle,
+  Play,
+  Eye,
+  EyeOff,
+  Search,
+  RotateCcw,
+  Layers,
+  List,
+} from 'lucide-react'
+import { api } from '../api/client'
+import type { DeckSummary, KnowledgeItemDto } from '../types'
+import { getModuleView } from '../modules/registry'
+import { useCompanion } from '../context/CompanionContext'
+
+type ReviewFilter = 'all' | 'new' | 'due' | 'weak'
+type ReviewViewMode = 'flashcard' | 'sheet'
+
+const FILTER_OPTIONS: { id: ReviewFilter; label: string }[] = [
+  { id: 'all', label: '全部' },
+  { id: 'new', label: '新卡' },
+  { id: 'due', label: '待复习' },
+  { id: 'weak', label: '待巩固' },
+]
+
+const RATING_OPTIONS = [
+  { rating: 1, label: '忘了', bg: 'var(--danger-soft)', color: 'var(--danger)' },
+  { rating: 2, label: '困难', bg: 'var(--warn-soft)', color: 'var(--warn)' },
+  { rating: 3, label: '良好', bg: 'var(--success-soft)', color: 'var(--success)' },
+  { rating: 4, label: '简单', bg: 'var(--accent-soft)', color: 'var(--accent)' },
+]
+
+function buildFlashcardQuiz(item: KnowledgeItemDto): Record<string, any> {
+  const p = item.payload ?? {}
+  if (item.moduleType === 'vocab') {
+    return {
+      prompt: '',
+      word: p.word ?? item.title,
+      phonetic: p.phonetic ?? '',
+      pos: p.pos ?? '',
+      examples: Array.isArray(p.examples) ? p.examples : [],
+    }
+  }
+  if (item.moduleType === 'algorithm') {
+    return {
+      name: p.name ?? item.title,
+      difficulty: p.difficulty ?? '',
+      instruction: '',
+    }
+  }
+  if (item.moduleType === 'java_qa' || item.moduleType === 'csharp_qa') {
+    return {
+      question: p.question ?? item.title,
+    }
+  }
+  return {
+    prompt: p.prompt ?? item.title,
+  }
+}
+
+export function ReviewPage() {
+  const navigate = useNavigate()
+  const [searchParams, setSearchParams] = useSearchParams()
+  const { incrementTodayCompleted } = useCompanion()
+
+  const initialDeckId = searchParams.get('deckId') ?? ''
+  const initialMistakesOnly = searchParams.get('mistakesOnly') === '1'
+  const initialTag = searchParams.get('tag')?.trim() ?? ''
+  const initialFilterParam = searchParams.get('filter')
+  const initialFilter: ReviewFilter =
+    initialFilterParam === 'new' || initialFilterParam === 'due' || initialFilterParam === 'weak'
+      ? initialFilterParam
+      : 'all'
+
+  const [decks, setDecks] = useState<DeckSummary[]>([])
+  const [sourceItems, setSourceItems] = useState<KnowledgeItemDto[]>([])
+  const [scope, setScope] = useState<string>(initialMistakesOnly ? '__mistakes__' : initialDeckId)
+  const [filter, setFilter] = useState<ReviewFilter>(initialFilter)
+  const [viewMode, setViewMode] = useState<ReviewViewMode>('flashcard')
+  const [searchKw, setSearchKw] = useState('')
+  const [syncFsrs, setSyncFsrs] = useState(false)
+  const [loading, setLoading] = useState(true)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [toast, setToast] = useState('')
+
+  // Flashcard state
+  const [queue, setQueue] = useState<KnowledgeItemDto[]>([])
+  const [index, setIndex] = useState(0)
+  const [flipped, setFlipped] = useState(false)
+
+  // Sheet state
+  const [expandAll, setExpandAll] = useState(false)
+  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({})
+
+  useEffect(() => {
+    api.getDecks().then(setDecks).catch(() => {})
+  }, [])
+
+  useEffect(() => {
+    let cancelled = false
+    async function load() {
+      try {
+        setLoading(true)
+        setError('')
+        if (scope === '__mistakes__') {
+          const mistakes = await api.getMistakes(initialTag || undefined)
+          if (cancelled) return
+          const mapped: KnowledgeItemDto[] = mistakes.map((m) => ({
+            id: m.itemId,
+            deckId: m.deckId,
+            moduleType: m.moduleType,
+            title: m.title,
+            tags: m.tags ?? [],
+            payload: m.payload ?? {},
+            difficultyHint: 3,
+            createdAt: '',
+            updatedAt: '',
+            memoryState: {
+              state: (m.state as any) ?? 'New',
+              stability: 0,
+              difficulty: 0,
+              elapsedDays: 0,
+              scheduledDays: 0,
+              reps: m.reps,
+              lapses: m.lapses,
+              dueAt: new Date().toISOString(),
+            },
+          }))
+          setSourceItems(mapped)
+        } else {
+          const res = await api.getItems({
+            deckId: scope || undefined,
+            tag: initialTag || undefined,
+            pageSize: 200,
+          })
+          if (cancelled) return
+          setSourceItems(res.items)
+        }
+      } catch (e: any) {
+        if (!cancelled) setError(e?.message ?? '加载复习内容失败')
+      } finally {
+        if (!cancelled) setLoading(false)
+      }
+    }
+    void load()
+    return () => {
+      cancelled = true
+    }
+  }, [scope, initialTag])
+
+  const filteredItems = useMemo(() => {
+    const nowMs = Date.now()
+    const kw = searchKw.trim().toLowerCase()
+    return sourceItems.filter((it) => {
+      const ms = it.memoryState
+      const state = ms?.state ?? 'New'
+      if (filter === 'new' && state !== 'New') return false
+      if (filter === 'due' && !(state !== 'New' && ms?.dueAt && new Date(ms.dueAt).getTime() <= nowMs)) return false
+      if (filter === 'weak' && !(state === 'Relearning' || (ms?.lapses ?? 0) > 0)) return false
+      if (kw) {
+        const hitTitle = it.title.toLowerCase().includes(kw)
+        const hitPayload = JSON.stringify(it.payload ?? {}).toLowerCase().includes(kw)
+        if (!hitTitle && !hitPayload) return false
+      }
+      return true
+    })
+  }, [sourceItems, filter, searchKw])
+
+  useEffect(() => {
+    setQueue(filteredItems)
+    setIndex(0)
+    setFlipped(false)
+  }, [filteredItems])
+
+  useEffect(() => {
+    if (!toast) return
+    const t = window.setTimeout(() => setToast(''), 2000)
+    return () => window.clearTimeout(t)
+  }, [toast])
+
+  const currentCard = queue[index] ?? null
+
+  useEffect(() => {
+    if (viewMode !== 'flashcard' || !currentCard) return
+    function onKeyDown(e: KeyboardEvent) {
+      const tag = (e.target as HTMLElement)?.tagName
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
+      if (e.code === 'Space') {
+        e.preventDefault()
+        setFlipped((v) => !v)
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault()
+        goNext()
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault()
+        goPrev()
+      } else if (syncFsrs && flipped && ['1', '2', '3', '4'].includes(e.key)) {
+        e.preventDefault()
+        void handleQuickRate(Number(e.key))
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [viewMode, currentCard, index, queue.length, syncFsrs, flipped, busy])
+
+  function handleScopeChange(nextScope: string) {
+    setScope(nextScope)
+    const nextParams = new URLSearchParams()
+    if (nextScope === '__mistakes__') {
+      nextParams.set('mistakesOnly', '1')
+    } else if (nextScope) {
+      nextParams.set('deckId', nextScope)
+    }
+    if (filter !== 'all') nextParams.set('filter', filter)
+    setSearchParams(nextParams, { replace: true })
+  }
+
+  function handleShuffle() {
+    if (queue.length <= 1) return
+    const copy = [...queue]
+    for (let i = copy.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1))
+      ;[copy[i], copy[j]] = [copy[j], copy[i]]
+    }
+    setQueue(copy)
+    setIndex(0)
+    setFlipped(false)
+    setToast('已打乱顺序')
+  }
+
+  function goPrev() {
+    if (queue.length === 0) return
+    setIndex((i) => Math.max(0, i - 1))
+    setFlipped(false)
+  }
+
+  function goNext() {
+    if (queue.length === 0) return
+    setIndex((i) => (i + 1 < queue.length ? i + 1 : 0))
+    setFlipped(false)
+  }
+
+  function deferCard() {
+    if (!currentCard || queue.length <= 1) return
+    const copy = [...queue]
+    const [removed] = copy.splice(index, 1)
+    copy.push(removed)
+    setQueue(copy)
+    setIndex((i) => Math.min(i, copy.length - 1))
+    setFlipped(false)
+    setToast('已移至末尾稍后再看')
+  }
+
+  async function handleQuickRate(rating: number) {
+    if (!currentCard || busy) return
+    try {
+      setBusy(true)
+      const res = await api.quickReviewItem(currentCard.id, rating)
+      setSourceItems((prev) =>
+        prev.map((it) =>
+          it.id === currentCard.id && res.memoryState ? { ...it, memoryState: res.memoryState } : it
+        )
+      )
+      incrementTodayCompleted()
+      setToast(`已记录 · 下次 ${res.nextIntervalText}`)
+      goNext()
+    } catch (e: any) {
+      setError(e?.message ?? '保存复习状态失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleStartQuiz() {
+    const ids = queue.slice(0, 20).map((i) => i.id)
+    if (ids.length === 0) return
+    try {
+      setBusy(true)
+      setError('')
+      const res = await api.createSession({
+        mode: 'Cram',
+        itemIds: ids,
+        updateFsrs: true,
+        mistakesOnly: scope === '__mistakes__',
+      })
+      navigate(`/study/${res.id}`)
+    } catch (e: any) {
+      setError(e?.message ?? '发起抽查失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  function toggleSheetItem(id: string) {
+    setExpandedIds((prev) => {
+      const currentlyOpen = prev[id] ?? expandAll
+      return { ...prev, [id]: !currentlyOpen }
+    })
+  }
+
+  function handleToggleExpandAll() {
+    const next = !expandAll
+    setExpandAll(next)
+    setExpandedIds({})
+  }
+
+  return (
+    <div className="space-y-4">
+      {/* Header & Controls */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-xl md:text-2xl font-extrabold dt-heading dt-page-title">自由复习</h1>
+        <div className="flex items-center gap-2">
+          <div
+            className="inline-flex p-0.5"
+            style={{
+              backgroundColor: 'var(--bg-surface)',
+              border: 'var(--border-width) solid var(--border-color)',
+              borderRadius: 'var(--radius-btn)',
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => setViewMode('flashcard')}
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-bold cursor-pointer transition"
+              style={{
+                backgroundColor: viewMode === 'flashcard' ? 'var(--accent)' : 'transparent',
+                color: viewMode === 'flashcard' ? 'var(--accent-text)' : 'var(--text-secondary)',
+                borderRadius: 'calc(var(--radius-btn) - 2px)',
+              }}
+            >
+              <Layers className="w-3.5 h-3.5" />
+              翻卡
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('sheet')}
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-bold cursor-pointer transition"
+              style={{
+                backgroundColor: viewMode === 'sheet' ? 'var(--accent)' : 'transparent',
+                color: viewMode === 'sheet' ? 'var(--accent-text)' : 'var(--text-secondary)',
+                borderRadius: 'calc(var(--radius-btn) - 2px)',
+              }}
+            >
+              <List className="w-3.5 h-3.5" />
+              速览
+            </button>
+          </div>
+          <button
+            type="button"
+            disabled={busy || queue.length === 0}
+            onClick={handleStartQuiz}
+            className="dt-btn-primary inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs md:text-sm"
+          >
+            <Play className="w-3.5 h-3.5" />
+            立即抽查
+          </button>
+        </div>
+      </div>
+
+      {/* Scope & Filter bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            value={scope}
+            onChange={(e) => handleScopeChange(e.target.value)}
+            className="dt-input px-3 py-1.5 text-xs md:text-sm font-medium"
+          >
+            <option value="">全部卡组</option>
+            <option value="__mistakes__">错题本</option>
+            {decks.map((d) => (
+              <option key={d.id} value={d.id}>
+                {d.name}
+              </option>
+            ))}
+          </select>
+
+          <div className="flex items-center gap-1">
+            {FILTER_OPTIONS.map((opt) => {
+              const active = filter === opt.id
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setFilter(opt.id)}
+                  className="px-2.5 py-1 text-xs font-bold cursor-pointer transition"
+                  style={{
+                    backgroundColor: active ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                    color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                    border: active ? '1.5px solid var(--accent)' : '1.5px solid var(--border-color)',
+                    borderRadius: 'var(--radius-btn)',
+                  }}
+                >
+                  {opt.label}
+                </button>
+              )
+            })}
+          </div>
+        </div>
+
+        {toast && (
+          <span className="text-xs font-semibold" style={{ color: 'var(--accent)' }}>
+            {toast}
+          </span>
+        )}
+      </div>
+
+      {error && (
+        <div
+          className="dt-panel p-3 text-sm"
+          style={{ backgroundColor: 'var(--danger-soft)', color: 'var(--danger)' }}
+        >
+          {error}
+        </div>
+      )}
+
+      {loading ? (
+        <div className="dt-panel p-14 text-center text-sm" style={{ color: 'var(--text-secondary)' }}>
+          加载中...
+        </div>
+      ) : queue.length === 0 ? (
+        <div className="dt-panel p-14 text-center text-sm" style={{ color: 'var(--text-secondary)' }}>
+          当前筛选下没有可复习的知识点
+        </div>
+      ) : viewMode === 'flashcard' && currentCard ? (
+        <div className="max-w-2xl mx-auto space-y-4">
+          {/* Card top meta */}
+          <div className="flex items-center justify-between text-xs" style={{ color: 'var(--text-secondary)' }}>
+            <span className="font-mono font-bold tabular-nums">
+              {index + 1} / {queue.length}
+            </span>
+            <div className="flex items-center gap-3">
+              <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={syncFsrs}
+                  onChange={(e) => setSyncFsrs(e.target.checked)}
+                />
+                同步 FSRS
+              </label>
+              <button
+                type="button"
+                onClick={handleShuffle}
+                className="inline-flex items-center gap-1 hover:opacity-100 opacity-80 cursor-pointer font-semibold"
+                style={{ color: 'var(--text-primary)' }}
+                title="随机乱序"
+              >
+                <Shuffle className="w-3.5 h-3.5" />
+                乱序
+              </button>
+            </div>
+          </div>
+
+          {/* Flip Card */}
+          {(() => {
+            const { QuizView, ReferenceView } = getModuleView(currentCard.moduleType)
+            return (
+              <div
+                onClick={() => setFlipped((v) => !v)}
+                className="dt-panel p-6 md:p-8 min-h-[280px] flex flex-col justify-between cursor-pointer select-none transition"
+              >
+                <div className="space-y-5">
+                  <QuizView
+                    quiz={buildFlashcardQuiz(currentCard)}
+                    activeQuizType="Flashcard"
+                  />
+
+                  {flipped && (
+                    <div
+                      className="pt-5 border-t"
+                      style={{ borderColor: 'var(--border-color)' }}
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <ReferenceView payload={currentCard.payload ?? {}} />
+                    </div>
+                  )}
+                </div>
+
+                {!flipped && (
+                  <div
+                    className="pt-8 text-center text-xs font-medium"
+                    style={{ color: 'var(--text-secondary)' }}
+                  >
+                    点击卡片或按 Space 查看解析
+                  </div>
+                )}
+              </div>
+            )
+          })()}
+
+          {/* Controls */}
+          {syncFsrs && flipped ? (
+            <div className="grid grid-cols-4 gap-2">
+              {RATING_OPTIONS.map((opt) => (
+                <button
+                  key={opt.rating}
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleQuickRate(opt.rating)}
+                  className="py-3 text-sm font-extrabold transition active:translate-y-0.5 cursor-pointer disabled:opacity-50"
+                  style={{
+                    backgroundColor: opt.bg,
+                    color: opt.color,
+                    border: 'var(--border-width) solid var(--border-color)',
+                    borderRadius: 'var(--radius-btn)',
+                  }}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          ) : (
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                disabled={index === 0}
+                onClick={goPrev}
+                className="dt-btn-secondary inline-flex items-center gap-1 px-3.5 py-2 text-xs md:text-sm"
+              >
+                <ChevronLeft className="w-4 h-4" />
+                上一张
+              </button>
+              <button
+                type="button"
+                disabled={queue.length <= 1}
+                onClick={deferCard}
+                className="dt-btn-secondary inline-flex items-center gap-1 px-3.5 py-2 text-xs md:text-sm"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                稍后再看
+              </button>
+              <button
+                type="button"
+                onClick={goNext}
+                className="dt-btn-primary inline-flex items-center gap-1 px-4 py-2 text-xs md:text-sm"
+              >
+                下一张
+                <ChevronRight className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+        </div>
+      ) : (
+        /* Study Sheet Mode */
+        <div className="space-y-3">
+          <div className="flex items-center gap-2">
+            <div className="relative flex-1">
+              <Search className="w-4 h-4 absolute left-3 top-2.5" style={{ color: 'var(--text-secondary)' }} />
+              <input
+                value={searchKw}
+                onChange={(e) => setSearchKw(e.target.value)}
+                placeholder="筛选关键词..."
+                className="dt-input w-full pl-9 pr-3 py-2 text-sm"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={handleToggleExpandAll}
+              className="dt-btn-secondary inline-flex items-center gap-1.5 px-3 py-2 text-xs shrink-0"
+            >
+              {expandAll ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+              {expandAll ? '遮罩默背' : '全部展开'}
+            </button>
+          </div>
+
+          <div className="dt-panel dt-divider overflow-hidden">
+            {queue.map((it, idx) => {
+              const isOpen = expandedIds[it.id] ?? expandAll
+              const { ReferenceView } = getModuleView(it.moduleType)
+              return (
+                <div key={it.id}>
+                  <button
+                    type="button"
+                    onClick={() => toggleSheetItem(it.id)}
+                    className="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left cursor-pointer hover:opacity-90 transition"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span
+                        className="text-xs font-mono tabular-nums shrink-0 w-6 text-right"
+                        style={{ color: 'var(--text-secondary)' }}
+                      >
+                        {idx + 1}
+                      </span>
+                      <span className="font-semibold text-sm truncate">{it.title}</span>
+                    </div>
+                    {isOpen ? (
+                      <ChevronUp className="w-4 h-4 shrink-0" style={{ color: 'var(--text-secondary)' }} />
+                    ) : (
+                      <ChevronDown className="w-4 h-4 shrink-0" style={{ color: 'var(--text-secondary)' }} />
+                    )}
+                  </button>
+                  {isOpen && (
+                    <div
+                      className="px-4 pb-4 pt-3 pl-13 border-t"
+                      style={{
+                        backgroundColor: 'var(--bg-surface-alt)',
+                        borderColor: 'var(--border-color)',
+                      }}
+                    >
+                      <ReferenceView payload={it.payload ?? {}} />
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
