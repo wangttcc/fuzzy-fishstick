@@ -8,6 +8,7 @@ public sealed record RubricQaPayload
 {
     public string Question { get; init; } = string.Empty;
     public string AnswerSummary { get; init; } = string.Empty;
+    public string Mnemonic { get; init; } = string.Empty;
     public List<RubricPoint> RubricPoints { get; init; } = [];
     public List<string> Pitfalls { get; init; } = [];
     public List<string> FollowUps { get; init; } = [];
@@ -30,7 +31,8 @@ public abstract class RubricQaModuleBase : ILearningModule
       "required": ["question", "answerSummary"],
       "properties": {
         "question": { "type": "string", "label": "面试问题" },
-        "answerSummary": { "type": "string", "label": "参考答案精要" },
+        "answerSummary": { "type": "string", "label": "参考答案（结构化易背版）" },
+        "mnemonic": { "type": "string", "label": "记忆口诀/框架" },
         "rubricPoints": { "type": "array", "label": "得分要点 (key/description/weight)" },
         "pitfalls": { "type": "array", "label": "常见易错点" },
         "followUps": { "type": "array", "label": "追问方向" },
@@ -137,13 +139,17 @@ public abstract class RubricQaModuleBase : ILearningModule
         }
 
         // Offline / error graceful fallback to self-evaluation mode
+        var fallbackMnemonic = !string.IsNullOrWhiteSpace(p.Mnemonic)
+            ? (p.Pitfalls.Count > 0 ? $"记忆口诀：{p.Mnemonic}｜易错提醒：{string.Join("；", p.Pitfalls)}" : $"记忆口诀：{p.Mnemonic}")
+            : (p.Pitfalls.Count > 0 ? $"易错提醒：{string.Join("；", p.Pitfalls)}" : null);
+
         return new EvaluationResult(
             0.5,
             "partial",
             [],
             p.RubricPoints.Select(r => $"{r.Key}：{r.Description}").ToList(),
             $"当前 AI 判分暂不可用，已自动切换为自评模式。请对照参考答案与要点自行选择 1~4 评级。\n参考：{p.AnswerSummary}",
-            p.Pitfalls.Count > 0 ? $"易错提醒：{string.Join("；", p.Pitfalls)}" : null,
+            fallbackMnemonic,
             FsrsScheduler.SuggestRating(0.5, hintUsedCount),
             UsedLlm: false,
             IsSelfEvalFallback: true);
@@ -156,7 +162,11 @@ public abstract class RubricQaModuleBase : ILearningModule
         var clamped = Math.Clamp(level, 1, 3);
 
         string hint;
-        if (p.RubricPoints.Count == 0)
+        if (clamped == 1 && !string.IsNullOrWhiteSpace(p.Mnemonic))
+        {
+            hint = $"记忆骨架：{p.Mnemonic}";
+        }
+        else if (p.RubricPoints.Count == 0)
         {
             hint = clamped switch
             {

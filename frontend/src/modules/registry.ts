@@ -9,9 +9,15 @@ export interface ModuleQuizViewProps {
   activeQuizType: string
 }
 
+export interface ModuleReferenceViewProps {
+  payload: Record<string, any>
+  cloakBold?: boolean
+  cloakResetKey?: string | number
+}
+
 export interface ModuleViewEntry {
   QuizView: ComponentType<ModuleQuizViewProps>
-  ReferenceView: ComponentType<{ payload: Record<string, any> }>
+  ReferenceView: ComponentType<ModuleReferenceViewProps>
 }
 
 const registry: Record<string, ModuleViewEntry> = {

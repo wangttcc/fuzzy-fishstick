@@ -231,6 +231,10 @@ export function buildHint(moduleType: string, title: string, p: Record<string, a
     const rubric = Array.isArray(p.rubricPoints) ? p.rubricPoints : []
     const pitfalls = Array.isArray(p.pitfalls) ? p.pitfalls : []
     const summary = String(p.answerSummary ?? '')
+    const mnemonicStr = typeof p.mnemonic === 'string' ? p.mnemonic.trim() : ''
+    if (clamped === 1 && mnemonicStr) {
+      return `记忆骨架：${mnemonicStr}`
+    }
     if (rubric.length === 0) {
       if (clamped === 1) return '方向提示：请先交代核心概念定义与解决什么问题。'
       if (clamped === 2) return '关键线索：补充底层数据结构/执行流程与关键权衡。'
@@ -255,6 +259,8 @@ export function buildHint(moduleType: string, title: string, p: Record<string, a
 
   const kps = Array.isArray(p.keyPoints) ? p.keyPoints : []
   const answer = String(p.answer ?? '')
+  const mnemonicStr = typeof p.mnemonic === 'string' ? p.mnemonic.trim() : ''
+  if (clamped === 1 && mnemonicStr) return `记忆骨架：${mnemonicStr}`
   if (clamped === 1) return kps.length > 0 ? `共有 ${kps.length} 个关键点。` : '回想最核心的一句话定义。'
   if (clamped === 2) return kps.length > 0 ? `第一要点提示：${kps[0]}` : p.notes || '尝试用自己的话举个例子。'
   return `参考开头：${shorten(answer, 35)}`
@@ -482,13 +488,21 @@ export async function evaluateAnswer(
         if (parsed) return parsed
       }
     }
+    const mnemonicStr = typeof p.mnemonic === 'string' ? p.mnemonic.trim() : ''
+    const fallbackMnemonic = mnemonicStr
+      ? pitfalls.length > 0
+        ? `记忆口诀：${mnemonicStr}｜易错提醒：${pitfalls.join('；')}`
+        : `记忆口诀：${mnemonicStr}`
+      : pitfalls.length > 0
+      ? `易错提醒：${pitfalls.join('；')}`
+      : null
     return {
       score: 0.5,
       verdict: 'partial',
       matchedPoints: [],
       missedPoints: rubricPoints.map((r: any) => `${r.key}：${r.description}`),
       feedback: `当前为离线自评模式（可在设置中填写 DeepSeek API Key 开启 AI 判分）。\n参考：${answerSummary}`,
-      mnemonic: pitfalls.length > 0 ? `易错提醒：${pitfalls.join('；')}` : null,
+      mnemonic: fallbackMnemonic,
       suggestedRating: suggestRating(0.5, hintUsedCount),
       usedLlm: false,
       isSelfEvalFallback: true,

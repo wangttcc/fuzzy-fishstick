@@ -29,6 +29,7 @@ import {
   getLocalUsageSummary,
   isAnyAiConfigured,
   streamChat,
+  stripCodeFences,
   testAiConnection,
 } from './directAi'
 import { buildFollowupMessages, evaluateAnswer, generateQuiz, getModuleMeta, buildHint, MODULES_META } from './modules'
@@ -178,9 +179,15 @@ function buildCompactAutoDetectPrompt(deckSummary: string): string {
   return `从笔记中拆分原子知识点并分类，仅输出合法JSON对象（无代码块/无说明）。
 moduleType可选及payload必填字段：
 - vocab: {word,phonetic,pos,meaningZh,rootsAffixes,examples[],synonyms[],mnemonic}
-- java_qa/csharp_qa: {question,answerSummary,rubricPoints:[{key,description,weight}],pitfalls[],followUps[],codeSnippet}
+- java_qa/csharp_qa: {question,answerSummary,mnemonic,rubricPoints:[{key,description,weight}],pitfalls[],followUps[],codeSnippet}
 - algorithm: {name,pattern,difficulty,coreIdea,timeComplexity,spaceComplexity,edgeCases[],templateCode,language}
-- custom_generic: {prompt,answer,keyPoints[],notes}
+- custom_generic: {prompt,answer,mnemonic,keyPoints[],notes}
+易背诵与完整性铁律（严禁违背）：
+1. 严禁过度精简或省略原笔记中的核心原理、触发条件、关键阈值/数值、优缺点对比或典型例子。
+2. 严禁把 answerSummary / answer 压成一整段塞满顿号和括号的缩写长句。
+3. answerSummary / answer 必须使用 Markdown「总-分结构」：第一行写一句核心结论/大前提；换行后用编号列表（1. 2. 3.）分层展开，每条写清「**记忆锚点**：机制/原因 + 典型示例或对比」；用 **关键词** 加粗标出最关键的术语和数字（用于挖空背诵）。
+4. mnemonic 必填一句简短顺口的记忆口诀/数字框架（如“三条件破其一：断共享、断可变、并发控”）。
+5. rubricPoints / keyPoints 必须完整覆盖所有要点，不丢点。
 已有卡组：
 ${deckSummary}
 规则：命中同主题同moduleType已有卡组填suggestedDeckId，否则置null并填简短中文suggestedDeckName。
@@ -191,7 +198,11 @@ function buildCompactTargetedPrompt(modName: string, modType: string, deckName: 
   return `将文档拆分为“${modName}”（moduleType:${modType}，卡组:${deckName}）原子卡片。
 仅输出合法JSON对象（无代码块）：
 {"items":[{"title":"","tags":[],"difficultyHint":3,"payload":{}}]}
-要求精炼、每点一卡，严格符合 ${modType} 字段。`
+每点一卡，严格符合 ${modType} 字段（qa 需含 mnemonic，generic 需含 mnemonic）。
+易背诵与完整性铁律：
+1. 严禁过度精简或省略原笔记中的核心原理、触发条件、关键阈值/数值、优缺点对比或典型例子，严禁把答案压成塞满顿号和括号的缩写长句。
+2. answerSummary / answer 必须使用 Markdown「总-分结构」：第一行核心结论，换行后用编号列表（1. 2. 3.）逐条写清「**记忆锚点**：机制/原因 + 典型示例」，并用 **关键词** 加粗核心术语和数字。
+3. mnemonic 必填一句简短顺口的记忆口诀/数字框架；rubricPoints / keyPoints 完整覆盖不丢点。`
 }
 
 async function runImportJob(
@@ -255,7 +266,7 @@ async function runImportJob(
           ],
           {
             model: input.model || undefined,
-            timeoutMs: 75_000,
+            timeoutMs: 110_000,
             scene: '智能导入',
           }
         )
@@ -489,6 +500,164 @@ export const localBackend = {
     return item
   },
 
+  async optimizeItemMemory(id: string): Promise<KnowledgeItemDto> {
+    if (!isAnyAiConfigured()) {
+      throw new Error('未配置 DeepSeek API Key，请先在设置页填写后再使用 AI 优化。')
+    }
+    const item = await getItem(id)
+    if (!item) throw new Error('知识点不存在')
+
+    const mod = (item.moduleType ?? '').toLowerCase()
+    const p = item.payload ?? {}
+    let systemPrompt = ''
+    let userPrompt = ''
+
+    if (mod === 'java_qa' || mod === 'csharp_qa') {
+      const rubricPoints = Array.isArray(p.rubricPoints) ? p.rubricPoints : []
+      const rubricText =
+        rubricPoints.length > 0
+          ? rubricPoints.map((r: any) => `- ${r.key} (权重${r.weight ?? 1}): ${r.description}`).join('\n')
+          : '（暂无）'
+      const pitfallsText = Array.isArray(p.pitfalls) && p.pitfalls.length > 0 ? p.pitfalls.join('；') : '（暂无）'
+      const followUpsText = Array.isArray(p.followUps) && p.followUps.length > 0 ? p.followUps.join('；') : '（暂无）'
+      systemPrompt = `你是擅长把技术面试题整理成“极易复习背诵版”的知识工程师。
+任务：将给定的问答卡片改写为**完整、不省略细节、结构清晰、一眼能记住**的易背版本。
+铁律：
+1. 绝不省略现有 answerSummary 与 rubricPoints 中的任何核心细节、数值、阈值、条件或案例；如现有内容太干瘪，适当补足“为什么/怎么做”的逻辑衔接让背诵更顺畅。
+2. 严禁把答案压成一整段塞满顿号和括号的缩写长句。
+3. answerSummary 必须使用 Markdown「总-分结构」：第一行写一句核心结论/大前提；换行后用编号列表（1. 2. 3.）分层展开，每条写清「**记忆锚点**：机制/原因 + 典型示例或对比」；用 **关键词** 加粗标出最关键的术语、条件和数字（用于前端点击挖空背诵）。
+4. mnemonic 必填一句简短顺口的记忆口诀/数字框架（不超过30字）。
+5. rubricPoints 完整覆盖全部要点（保留或细化 key、description、weight）；pitfalls 列出 1~3 条常见坑。
+6. 只输出严格合法的 JSON 对象，不要包含 Markdown 代码块或说明文字：
+{"mnemonic":"","answerSummary":"","rubricPoints":[{"key":"","description":"","weight":20}],"pitfalls":[""]}`
+      userPrompt = `标题：${item.title}
+问题：${p.question ?? item.title}
+现有参考答案：${p.answerSummary ?? ''}
+现有得分要点：
+${rubricText}
+现有易错点：${pitfallsText}
+常见追问：${followUpsText}
+示例代码：${p.codeSnippet || '无'}`
+    } else if (mod === 'algorithm') {
+      const edgeCases = Array.isArray(p.edgeCases) ? p.edgeCases : []
+      systemPrompt = `你是算法面试教练。请将给定算法题的核心思路优化为分步骤、极易记忆与复述的 Markdown 版本。
+要求：
+1. 保留原有套路与复杂度信息，不省略关键不变量与边界条件。
+2. coreIdea 使用 Markdown「总-分结构」：先一句核心套路总结，再换行用编号步骤（1. 2. 3.）说明状态/指针维护与终止条件，用 **关键词** 加粗核心操作与变量。
+3. edgeCases 完整列出 2~4 条常见边界条件。
+4. 只输出严格合法 JSON 对象（无代码块）：
+{"coreIdea":"","edgeCases":[""]}`
+      userPrompt = `题目：${p.name ?? item.title}（${item.title}）
+套路：${p.pattern ?? ''}
+时间复杂度：${p.timeComplexity ?? ''} / 空间复杂度：${p.spaceComplexity ?? ''}
+现有核心思路：${p.coreIdea ?? ''}
+现有边界条件：${edgeCases.join('；')}`
+    } else if (mod === 'vocab') {
+      const examples = Array.isArray(p.examples) ? p.examples : []
+      systemPrompt = `你是英语词汇记忆专家。请补全并优化该单词的助记信息，让复习时一眼记住。
+只输出严格合法 JSON 对象（无代码块）：
+{"mnemonic":"生动形象的助记法","rootsAffixes":"词根词缀拆解（如无则留空）","examples":["1~2句贴合工程或日常场景的自然例句"]}`
+      userPrompt = `单词：${p.word ?? item.title}（${p.pos ?? ''} ${p.meaningZh ?? ''}）
+现有词根词缀：${p.rootsAffixes ?? ''}
+现有助记：${p.mnemonic ?? ''}
+现有例句：${examples.join(' / ')}`
+    } else {
+      const kps = Array.isArray(p.keyPoints) ? p.keyPoints : []
+      const kpText = kps.length > 0 ? kps.map((k: string) => `- ${k}`).join('\n') : '（暂无）'
+      systemPrompt = `你是擅长把知识卡片整理成“极易复习背诵版”的知识工程师。
+铁律：
+1. 绝不省略现有 answer 与 keyPoints 中的任何核心细节、数值、条件或例子；如原内容过于压缩，补足必要的逻辑衔接让背诵更顺畅。
+2. 严禁把答案压成一整段塞满顿号和括号的缩写长句。
+3. answer 必须使用 Markdown「总-分结构」：第一行写核心结论，换行后用编号列表（1. 2. 3.）逐条写清「**记忆锚点**：说明/原因 + 示例」，并用 **关键词** 加粗核心术语和数字（用于挖空背诵）。
+4. mnemonic 必填一句简短顺口的记忆口诀/数字框架。
+5. keyPoints 完整覆盖所有要点，不丢点；notes 保留或补充 1 句复习提醒。
+6. 只输出严格合法 JSON 对象（无代码块）：
+{"mnemonic":"","answer":"","keyPoints":[""],"notes":""}`
+      userPrompt = `标题：${item.title}
+问题：${p.prompt ?? item.title}
+现有参考答案：${p.answer ?? ''}
+现有关键要点：
+${kpText}
+现有备注：${p.notes ?? ''}`
+    }
+
+    const res = await completeJson(
+      [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ],
+      { timeoutMs: 60_000, scene: '记忆优化' }
+    )
+
+    if (!res.success || !res.rawJson) {
+      throw new Error(`AI 优化失败：${res.errorMessage || 'AI 服务暂时不可用，请稍后重试。'}`)
+    }
+
+    let parsed: Record<string, any>
+    try {
+      parsed = JSON.parse(stripCodeFences(res.rawJson))
+    } catch {
+      throw new Error('AI 返回格式解析失败，原内容未修改。')
+    }
+
+    const nextPayload: Record<string, any> = { ...p }
+    if (mod === 'java_qa' || mod === 'csharp_qa') {
+      if (typeof parsed.answerSummary === 'string' && parsed.answerSummary.trim()) {
+        nextPayload.answerSummary = parsed.answerSummary.trim()
+      }
+      if (typeof parsed.mnemonic === 'string' && parsed.mnemonic.trim()) {
+        nextPayload.mnemonic = parsed.mnemonic.trim()
+      }
+      if (Array.isArray(parsed.rubricPoints) && parsed.rubricPoints.length > 0) {
+        nextPayload.rubricPoints = parsed.rubricPoints
+          .filter((r: any) => r && (r.key || r.description))
+          .map((r: any) => ({
+            key: String(r.key ?? '').trim(),
+            description: String(r.description ?? '').trim(),
+            weight: Number(r.weight) || 1,
+          }))
+      }
+      if (Array.isArray(parsed.pitfalls) && parsed.pitfalls.length > 0) {
+        nextPayload.pitfalls = parsed.pitfalls.map(String).map((s: string) => s.trim()).filter(Boolean)
+      }
+    } else if (mod === 'algorithm') {
+      if (typeof parsed.coreIdea === 'string' && parsed.coreIdea.trim()) {
+        nextPayload.coreIdea = parsed.coreIdea.trim()
+      }
+      if (Array.isArray(parsed.edgeCases) && parsed.edgeCases.length > 0) {
+        nextPayload.edgeCases = parsed.edgeCases.map(String).map((s: string) => s.trim()).filter(Boolean)
+      }
+    } else if (mod === 'vocab') {
+      if (typeof parsed.mnemonic === 'string' && parsed.mnemonic.trim()) {
+        nextPayload.mnemonic = parsed.mnemonic.trim()
+      }
+      if (typeof parsed.rootsAffixes === 'string' && parsed.rootsAffixes.trim()) {
+        nextPayload.rootsAffixes = parsed.rootsAffixes.trim()
+      }
+      if (Array.isArray(parsed.examples) && parsed.examples.length > 0) {
+        nextPayload.examples = parsed.examples.map(String).map((s: string) => s.trim()).filter(Boolean)
+      }
+    } else {
+      if (typeof parsed.answer === 'string' && parsed.answer.trim()) {
+        nextPayload.answer = parsed.answer.trim()
+      }
+      if (typeof parsed.mnemonic === 'string' && parsed.mnemonic.trim()) {
+        nextPayload.mnemonic = parsed.mnemonic.trim()
+      }
+      if (Array.isArray(parsed.keyPoints) && parsed.keyPoints.length > 0) {
+        nextPayload.keyPoints = parsed.keyPoints.map(String).map((s: string) => s.trim()).filter(Boolean)
+      }
+      if (typeof parsed.notes === 'string' && parsed.notes.trim()) {
+        nextPayload.notes = parsed.notes.trim()
+      }
+    }
+
+    item.payload = nextPayload
+    item.updatedAt = new Date().toISOString()
+    await putItem(item)
+    return item
+  },
+
   async quickReviewItem(id: string, finalRating: number, durationMs = 0) {
     if (finalRating < 1 || finalRating > 4) throw new Error('评级必须是 1~4 之间的整数')
     const [item, decks, prefs] = await Promise.all([getItem(id), listDecks(), getPreferences()])
@@ -560,7 +729,7 @@ export const localBackend = {
     provider?: string | null
     model?: string | null
   }): Promise<ImportJobState> {
-    const chunks = splitMarkdownChunks(body.content, 5000)
+    const chunks = splitMarkdownChunks(body.content, 3500)
     const safeChunks = chunks.length > 0 ? chunks : [body.content]
     const jobId = uid('job')
     const job: LocalImportJobInternal = {

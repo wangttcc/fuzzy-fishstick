@@ -125,7 +125,7 @@ public sealed class ImportJobService(
 
     public Task<ImportJobSummaryDto> StartJobAsync(StartImportJobInput input, CancellationToken ct = default)
     {
-        const int chunkSize = 5000;
+        const int chunkSize = 3500;
         var format = (input.Format ?? "markdown").Trim().ToLowerInvariant();
         if (format == "text") format = "markdown";
 
@@ -244,7 +244,7 @@ public sealed class ImportJobService(
                         [new("system", compactPrompt), new("user", userPrompt)],
                         useReasoner: useReasoner,
                         ct: ct,
-                        timeoutSeconds: 75,
+                        timeoutSeconds: 110,
                         modelOverride: model,
                         scene: "智能导入");
 
@@ -378,14 +378,20 @@ public sealed class ImportJobService(
         }
     }
 
-    // Ultra-compact prompts reduce output latency by ~40% while keeping high card quality
+    // Prompts enforce complete, structured, easy-to-memorize answers without omitting key details
     private static string BuildCompactAutoDetectPrompt(string deckSummary) => $$"""
         从笔记中拆分原子知识点并分类，仅输出合法JSON对象（无代码块/无说明）。
         moduleType可选及payload必填字段：
         - vocab: {word,phonetic,pos,meaningZh,rootsAffixes,examples[],synonyms[],mnemonic}
-        - java_qa/csharp_qa: {question,answerSummary,rubricPoints:[{key,description,weight}],pitfalls[],followUps[],codeSnippet}
+        - java_qa/csharp_qa: {question,answerSummary,mnemonic,rubricPoints:[{key,description,weight}],pitfalls[],followUps[],codeSnippet}
         - algorithm: {name,pattern,difficulty,coreIdea,timeComplexity,spaceComplexity,edgeCases[],templateCode,language}
-        - custom_generic: {prompt,answer,keyPoints[],notes}
+        - custom_generic: {prompt,answer,mnemonic,keyPoints[],notes}
+        易背诵与完整性铁律（严禁违背）：
+        1. 严禁过度精简或省略原笔记中的核心原理、触发条件、关键阈值/数值、优缺点对比或典型例子。
+        2. 严禁把 answerSummary / answer 压成一整段塞满顿号和括号的缩写长句。
+        3. answerSummary / answer 必须使用 Markdown「总-分结构」：第一行写一句核心结论/大前提；换行后用编号列表（1. 2. 3.）分层展开，每条写清「**记忆锚点**：机制/原因 + 典型示例或对比」；用 **关键词** 加粗标出最关键的术语和数字（用于挖空背诵）。
+        4. mnemonic 必填一句简短顺口的记忆口诀/数字框架（如“三条件破其一：断共享、断可变、并发控”）。
+        5. rubricPoints / keyPoints 必须完整覆盖所有要点，不丢点。
         已有卡组：
         {{deckSummary}}
         规则：命中同主题同moduleType已有卡组填suggestedDeckId，否则置null并填简短中文suggestedDeckName。
@@ -396,6 +402,10 @@ public sealed class ImportJobService(
         将文档拆分为“{{module.DisplayName}}”（moduleType:{{module.ModuleType}}，卡组:{{deck.Name}}）原子卡片。
         仅输出合法JSON对象（无代码块）：
         {"items":[{"title":"","tags":[],"difficultyHint":3,"payload":{ "key": "value" } }]}
-        要求精炼、每点一卡，严格符合 {{module.ModuleType}} 字段：{vocab: word/meaningZh/pos/phonetic/examples/mnemonic; qa: question/answerSummary/rubricPoints/pitfalls/followUps; algorithm: name/pattern/coreIdea/timeComplexity/spaceComplexity/edgeCases/templateCode; generic: prompt/answer/keyPoints}。
+        每点一卡，严格符合 {{module.ModuleType}} 字段：{vocab: word/meaningZh/pos/phonetic/examples/mnemonic; qa: question/answerSummary/mnemonic/rubricPoints/pitfalls/followUps/codeSnippet; algorithm: name/pattern/coreIdea/timeComplexity/spaceComplexity/edgeCases/templateCode; generic: prompt/answer/mnemonic/keyPoints/notes}。
+        易背诵与完整性铁律：
+        1. 严禁过度精简或省略原笔记中的核心原理、触发条件、关键阈值/数值、优缺点对比或典型例子，严禁把答案压成塞满顿号和括号的缩写长句。
+        2. answerSummary / answer 必须使用 Markdown「总-分结构」：第一行核心结论，换行后用编号列表（1. 2. 3.）逐条写清「**记忆锚点**：机制/原因 + 典型示例」，并用 **关键词** 加粗核心术语和数字。
+        3. mnemonic 必填一句简短顺口的记忆口诀/数字框架；rubricPoints / keyPoints 完整覆盖不丢点。
         """;
 }

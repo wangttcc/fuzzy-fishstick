@@ -1,21 +1,92 @@
-import type { ModuleQuizViewProps } from './registry'
+import { MarkdownContent } from '../components/MarkdownContent'
+import type { ModuleQuizViewProps, ModuleReferenceViewProps } from './registry'
 
 export function GenericQuizView({ quiz }: ModuleQuizViewProps) {
   return (
-    <div className="text-lg font-semibold text-slate-900 whitespace-pre-wrap">{quiz.prompt}</div>
+    <div
+      className="text-lg font-semibold whitespace-pre-wrap leading-relaxed"
+      style={{ color: 'var(--text-primary)' }}
+    >
+      {quiz.prompt}
+    </div>
   )
 }
 
-export function GenericReferenceView({ payload }: { payload: Record<string, any> }) {
+export function GenericReferenceView({
+  payload,
+  cloakBold = false,
+  cloakResetKey,
+}: ModuleReferenceViewProps) {
+  const mnemonic = typeof payload.mnemonic === 'string' ? payload.mnemonic.trim() : ''
+  const answer = typeof payload.answer === 'string' ? payload.answer : ''
+  const keyPoints = Array.isArray(payload.keyPoints) ? payload.keyPoints.filter(Boolean) : []
+
   return (
-    <div className="space-y-2 text-sm text-slate-700">
-      <div className="whitespace-pre-wrap">{payload.answer}</div>
-      {Array.isArray(payload.keyPoints) && payload.keyPoints.length > 0 && (
-        <ul className="list-disc list-inside text-slate-600">
-          {payload.keyPoints.map((k: string, idx: number) => <li key={idx}>{k}</li>)}
-        </ul>
+    <div className="space-y-3.5 text-sm">
+      {mnemonic && (
+        <div
+          className="px-3.5 py-2.5 rounded-r text-sm leading-relaxed"
+          style={{
+            backgroundColor: 'var(--accent-soft)',
+            borderLeft: '4px solid var(--accent)',
+            color: 'var(--text-primary)',
+          }}
+        >
+          <span className="font-extrabold mr-1.5" style={{ color: 'var(--accent)' }}>
+            记忆口诀
+          </span>
+          <span className="font-semibold">{mnemonic}</span>
+        </div>
       )}
-      {payload.notes && <div className="text-xs text-slate-500">备注：{payload.notes}</div>}
+
+      <div>
+        <div className="font-bold text-xs uppercase tracking-wide mb-1.5" style={{ color: 'var(--text-secondary)' }}>
+          参考答案
+        </div>
+        <div
+          className="p-3 rounded-lg"
+          style={{
+            backgroundColor: 'var(--bg-surface-alt)',
+            border: '1px solid var(--border-color)',
+          }}
+        >
+          <MarkdownContent
+            content={answer}
+            cloakBold={cloakBold}
+            cloakResetKey={cloakResetKey}
+          />
+        </div>
+      </div>
+
+      {keyPoints.length > 0 && (
+        <div>
+          <div className="font-bold text-xs uppercase tracking-wide mb-1.5" style={{ color: 'var(--text-secondary)' }}>
+            核心要点
+          </div>
+          <ul
+            className="space-y-1.5 pl-4 list-disc leading-relaxed"
+            style={{ color: 'var(--text-primary)' }}
+          >
+            {keyPoints.map((k: string, idx: number) => (
+              <li key={idx}>{k}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {payload.notes && (
+        <div
+          className="px-3 py-2 rounded-lg text-xs leading-relaxed"
+          style={{
+            backgroundColor: 'var(--bg-surface-alt)',
+            color: 'var(--text-secondary)',
+            border: '1px solid var(--border-color)',
+          }}
+        >
+          <span className="font-bold">补充备注：</span>
+          {payload.notes}
+        </div>
+      )}
     </div>
   )
 }

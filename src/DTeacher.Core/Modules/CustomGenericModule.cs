@@ -8,6 +8,7 @@ public sealed record GenericPayload
 {
     public string Prompt { get; init; } = string.Empty;
     public string Answer { get; init; } = string.Empty;
+    public string Mnemonic { get; init; } = string.Empty;
     public List<string> KeyPoints { get; init; } = [];
     public string Notes { get; init; } = string.Empty;
     public string Extra { get; init; } = string.Empty;
@@ -28,6 +29,7 @@ public sealed class CustomGenericModule : ILearningModule
       "properties": {
         "prompt": { "type": "string", "label": "问题/正面" },
         "answer": { "type": "string", "label": "答案/背面" },
+        "mnemonic": { "type": "string", "label": "记忆口诀/框架" },
         "keyPoints": { "type": "array", "label": "关键要点" },
         "notes": { "type": "string", "label": "备注" },
         "extra": { "type": "string", "label": "扩展信息" }
@@ -128,7 +130,9 @@ public sealed class CustomGenericModule : ILearningModule
         var p = ModuleJson.DeserializeOrDefault<GenericPayload>(payloadJson);
         var hint = Math.Clamp(level, 1, 3) switch
         {
-            1 => p.KeyPoints.Count > 0 ? $"共有 {p.KeyPoints.Count} 个关键点。" : "回想最核心的一句话定义。",
+            1 => !string.IsNullOrWhiteSpace(p.Mnemonic)
+                ? $"记忆骨架：{p.Mnemonic}"
+                : (p.KeyPoints.Count > 0 ? $"共有 {p.KeyPoints.Count} 个关键点。" : "回想最核心的一句话定义。"),
             2 => p.KeyPoints.Count > 0 ? $"第一要点提示：{p.KeyPoints[0]}" : (string.IsNullOrWhiteSpace(p.Notes) ? "尝试用自己的话举个例子。" : p.Notes),
             _ => p.Answer.Length > 35 ? $"参考开头：{p.Answer[..35]}..." : $"参考答案：{p.Answer}"
         };

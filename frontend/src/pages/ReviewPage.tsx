@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import {
   ChevronLeft,
@@ -13,6 +13,9 @@ import {
   RotateCcw,
   Layers,
   List,
+  Sparkles,
+  Loader2,
+  Highlighter,
 } from 'lucide-react'
 import { api } from '../api/client'
 import type { DeckSummary, KnowledgeItemDto } from '../types'
@@ -94,6 +97,9 @@ export function ReviewPage() {
   const [queue, setQueue] = useState<KnowledgeItemDto[]>([])
   const [index, setIndex] = useState(0)
   const [flipped, setFlipped] = useState(false)
+  const [cloakBold, setCloakBold] = useState(false)
+  const [optimizingId, setOptimizingId] = useState<string | null>(null)
+  const lastFilteredIdsKeyRef = useRef<string>('')
 
   // Sheet state
   const [expandAll, setExpandAll] = useState(false)
@@ -173,11 +179,23 @@ export function ReviewPage() {
     })
   }, [sourceItems, filter, searchKw])
 
+  const filteredIdsKey = useMemo(
+    () => filteredItems.map((it) => it.id).join(','),
+    [filteredItems]
+  )
+
   useEffect(() => {
-    setQueue(filteredItems)
-    setIndex(0)
-    setFlipped(false)
-  }, [filteredItems])
+    if (lastFilteredIdsKeyRef.current !== filteredIdsKey) {
+      lastFilteredIdsKeyRef.current = filteredIdsKey
+      setQueue(filteredItems)
+      setIndex(0)
+      setFlipped(false)
+      return
+    }
+    // Same filtered item set: sync updated item data in-place without resetting index or flip state
+    const byId = new Map(filteredItems.map((it) => [it.id, it]))
+    setQueue((prev) => prev.map((it) => byId.get(it.id) ?? it))
+  }, [filteredItems, filteredIdsKey])
 
   useEffect(() => {
     if (!toast) return
@@ -275,6 +293,22 @@ export function ReviewPage() {
       setError(e?.message ?? '保存复习状态失败')
     } finally {
       setBusy(false)
+    }
+  }
+
+  async function handleOptimizeCard(item: KnowledgeItemDto) {
+    if (optimizingId) return
+    try {
+      setOptimizingId(item.id)
+      setError('')
+      const updated = await api.optimizeItemMemory(item.id)
+      setSourceItems((prev) => prev.map((it) => (it.id === item.id ? updated : it)))
+      setQueue((prev) => prev.map((it) => (it.id === item.id ? updated : it)))
+      setToast('已优化为易背诵结构')
+    } catch (e: any) {
+      setError(e?.message ?? 'AI 优化失败')
+    } finally {
+      setOptimizingId(null)
     }
   }
 
@@ -431,11 +465,25 @@ export function ReviewPage() {
       ) : viewMode === 'flashcard' && currentCard ? (
         <div className="max-w-2xl mx-auto space-y-4">
           {/* Card top meta */}
-          <div className="flex items-center justify-between text-xs" style={{ color: 'var(--text-secondary)' }}>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs" style={{ color: 'var(--text-secondary)' }}>
             <span className="font-mono font-bold tabular-nums">
               {index + 1} / {queue.length}
             </span>
             <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={() => setCloakBold((v) => !v)}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded font-semibold cursor-pointer transition"
+                style={{
+                  backgroundColor: cloakBold ? 'var(--accent-soft)' : 'transparent',
+                  color: cloakBold ? 'var(--accent)' : 'var(--text-primary)',
+                  border: cloakBold ? '1px solid var(--accent)' : '1px solid transparent',
+                }}
+                title="遮罩加粗关键词，点击逐个揭晓"
+              >
+                <Highlighter className="w-3.5 h-3.5" />
+                重点挖空
+              </button>
               <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
                 <input
                   type="checkbox"
@@ -460,6 +508,7 @@ export function ReviewPage() {
           {/* Flip Card */}
           {(() => {
             const { QuizView, ReferenceView } = getModuleView(currentCard.moduleType)
+            const isOptimizing = optimizingId === currentCard.id
             return (
               <div
                 onClick={() => setFlipped((v) => !v)}
@@ -473,11 +522,38 @@ export function ReviewPage() {
 
                   {flipped && (
                     <div
-                      className="pt-5 border-t"
+                      className="pt-5 border-t space-y-4"
                       style={{ borderColor: 'var(--border-color)' }}
                       onClick={(e) => e.stopPropagation()}
                     >
-                      <ReferenceView payload={currentCard.payload ?? {}} />
+                      {cloakBold && (
+                        <div className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                          点击虚线遮罩词块可逐个揭晓重点
+                        </div>
+                      )}
+                      <ReferenceView
+                        payload={currentCard.payload ?? {}}
+                        cloakBold={cloakBold}
+                        cloakResetKey={currentCard.id}
+                      />
+                      <div
+                        className="pt-3 border-t flex items-center justify-end"
+                        style={{ borderColor: 'var(--border-color)' }}
+                      >
+                        <button
+                          type="button"
+                          disabled={Boolean(optimizingId)}
+                          onClick={() => void handleOptimizeCard(currentCard)}
+                          className="dt-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold disabled:opacity-50"
+                        >
+                          {isOptimizing ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" style={{ color: 'var(--accent)' }} />
+                          ) : (
+                            <Sparkles className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
+                          )}
+                          {isOptimizing ? 'AI 整理记忆结构中...' : 'AI 优化为易背版'}
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>
@@ -561,6 +637,23 @@ export function ReviewPage() {
             </div>
             <button
               type="button"
+              onClick={() => setCloakBold((v) => !v)}
+              className="dt-btn-secondary inline-flex items-center gap-1.5 px-3 py-2 text-xs shrink-0"
+              style={
+                cloakBold
+                  ? {
+                      backgroundColor: 'var(--accent-soft)',
+                      borderColor: 'var(--accent)',
+                      color: 'var(--accent)',
+                    }
+                  : undefined
+              }
+            >
+              <Highlighter className="w-3.5 h-3.5" />
+              重点挖空
+            </button>
+            <button
+              type="button"
               onClick={handleToggleExpandAll}
               className="dt-btn-secondary inline-flex items-center gap-1.5 px-3 py-2 text-xs shrink-0"
             >
@@ -597,13 +690,17 @@ export function ReviewPage() {
                   </button>
                   {isOpen && (
                     <div
-                      className="px-4 pb-4 pt-3 pl-13 border-t"
+                      className="px-4 pb-4 pt-3 pl-13 border-t space-y-3"
                       style={{
                         backgroundColor: 'var(--bg-surface-alt)',
                         borderColor: 'var(--border-color)',
                       }}
                     >
-                      <ReferenceView payload={it.payload ?? {}} />
+                      <ReferenceView
+                        payload={it.payload ?? {}}
+                        cloakBold={cloakBold}
+                        cloakResetKey={it.id}
+                      />
                     </div>
                   )}
                 </div>

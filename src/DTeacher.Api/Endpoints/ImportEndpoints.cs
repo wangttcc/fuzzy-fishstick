@@ -451,7 +451,7 @@ public static class ImportEndpoints
                 [new("system", sysPrompt), new("user", userPrompt)],
                 useReasoner: false,
                 ct: ct,
-                timeoutSeconds: 90,
+                timeoutSeconds: 110,
                 scene: "智能导入");
 
             if (!res.Success || string.IsNullOrWhiteSpace(res.RawJson))
@@ -483,12 +483,17 @@ public static class ImportEndpoints
 
         归类与提炼规则：
         1. 若是英语单词/术语词汇记忆，选 "vocab"，尽量补全 phonetic、pos、meaningZh、rootsAffixes、examples、synonyms、mnemonic。
-        2. 若是 Java / JVM / Spring / 并发 / MySQL(偏Java面试) 八股，选 "java_qa"，必须生成 question、answerSummary、rubricPoints（每项含 key、description、weight）、pitfalls、followUps。
-        3. 若是 C# / .NET / CLR / ASP.NET Core / EF Core / LINQ 知识点，选 "csharp_qa"，同样必须生成 question、answerSummary、rubricPoints、pitfalls、followUps，如有代码放入 codeSnippet。
+        2. 若是 Java / JVM / Spring / 并发 / MySQL(偏Java面试) 八股，选 "java_qa"，必须生成 question、answerSummary、mnemonic、rubricPoints（每项含 key、description、weight）、pitfalls、followUps。
+        3. 若是 C# / .NET / CLR / ASP.NET Core / EF Core / LINQ 知识点，选 "csharp_qa"，同样必须生成 question、answerSummary、mnemonic、rubricPoints、pitfalls、followUps，如有代码放入 codeSnippet。
         4. 若是数据结构与算法题/模板，选 "algorithm"，生成 name、pattern、difficulty、coreIdea、timeComplexity、spaceComplexity、edgeCases、templateCode、language。
-        5. 其他任意学科（前端、网络、操作系统、设计模式、通识等），选 "custom_generic"，生成 prompt、answer、keyPoints、notes。
-        6. 若现有卡组中有同主题且同 moduleType 的卡组，填写 suggestedDeckId 为其 id；否则 suggestedDeckId 置为 null，并给出简明中文 suggestedDeckName（如 "Redis 核心面试题"、"计算机网络要点"）。
-        7. 只输出严格合法的 JSON 对象，不要包含 Markdown 代码块或解释文字，格式如下：
+        5. 其他任意学科（前端、网络、操作系统、设计模式、通识等），选 "custom_generic"，生成 prompt、answer、mnemonic、keyPoints、notes。
+        6. 易背诵与完整性铁律（严禁违背）：
+           - 严禁把答案压成一整段塞满顿号和括号的缩写长句，严禁省略原笔记中的核心原理、触发条件、关键阈值/数值、优缺点对比或典型例子。
+           - answerSummary / answer 必须采用 Markdown「总-分结构」：第一行写一句核心结论/大前提；换行后用编号列表（1. 2. 3.）或分层要点展开，每条写清「**记忆锚点**：机制/原因 + 典型示例或对比」；用 **关键词** 加粗标出最关键的术语和数字（配合前端挖空背诵）。
+           - mnemonic 必填一句简短顺口的记忆口诀/数字框架（如“三条件破其一：断共享、断可变、并发控”）。
+           - rubricPoints / keyPoints 完整覆盖所有要点，不丢点。
+        7. 若现有卡组中有同主题且同 moduleType 的卡组，填写 suggestedDeckId 为其 id；否则 suggestedDeckId 置为 null，并给出简明中文 suggestedDeckName（如 "Redis 核心面试题"、"计算机网络要点"）。
+        8. 只输出严格合法的 JSON 对象，不要包含 Markdown 代码块或解释文字，格式如下：
         {
           "items": [
             {
@@ -516,8 +521,11 @@ public static class ImportEndpoints
 
         要求：
         - 尽量拆解细粒度、可独立抽查的知识点，不要把整篇文档塞进一张卡。
+        - 严禁过度精简或省略原笔记中的核心原理、触发条件、关键阈值/数值、优缺点对比或典型例子，严禁把答案压成一整段塞满顿号和括号的缩写长句。
+        - answerSummary / answer 必须采用 Markdown「总-分结构」：第一行写一句核心结论/大前提，换行后用编号列表（1. 2. 3.）逐条写清「**记忆锚点**：机制/原因 + 典型示例或对比」，并用 **关键词** 加粗核心术语和数字。
+        - 对于 qa 与 generic 模块，mnemonic 必填一句简短顺口的记忆口诀/数字框架；rubricPoints / keyPoints 完整覆盖所有要点，不丢点。
         - 对于 qa 模块，务必提炼 rubricPoints（含 key、description、weight）、pitfalls 与 followUps。
-        - 对于 algorithm 模块，务必补全 timeComplexity、spaceComplexity、edgeCases 与 templateCode。
+        - 对于 algorithm 模块，务必补全 timeComplexity、spaceComplexity、edgeCases 与 templateCode，coreIdea 也按分步骤 + **关键词** 加粗整理。
         - 只输出严格合法的 JSON 对象，不要包含 Markdown 代码块或多余文字，格式如下：
         {
           "items": [

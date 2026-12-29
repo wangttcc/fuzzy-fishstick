@@ -15,6 +15,7 @@ import {
   Check,
   X,
   Bot,
+  Loader2,
 } from 'lucide-react'
 import { api } from '../api/client'
 import type { DeckSummary, KnowledgeItemDto, LearningModuleMeta } from '../types'
@@ -93,6 +94,7 @@ function buildEditState(item: KnowledgeItemDto): EditState {
     fields.examples = Array.isArray(p.examples) ? p.examples.join('\n') : ''
   } else if (item.moduleType === 'java_qa' || item.moduleType === 'csharp_qa') {
     fields.question = p.question ?? item.title
+    fields.mnemonic = p.mnemonic ?? ''
     fields.answerSummary = p.answerSummary ?? ''
     fields.rubricPoints = Array.isArray(p.rubricPoints)
       ? p.rubricPoints.map((r: any) => `${r.key ?? ''}: ${r.description ?? ''}`).join('\n')
@@ -110,6 +112,7 @@ function buildEditState(item: KnowledgeItemDto): EditState {
     fields.templateCode = p.templateCode ?? ''
   } else {
     fields.prompt = p.prompt ?? item.title
+    fields.mnemonic = p.mnemonic ?? ''
     fields.answer = p.answer ?? ''
     fields.keyPoints = Array.isArray(p.keyPoints) ? p.keyPoints.join('\n') : ''
     fields.notes = p.notes ?? ''
@@ -156,6 +159,7 @@ function buildUpdatedPayload(original: Record<string, any>, edit: EditState): Re
     return {
       ...original,
       question: f.question.trim(),
+      mnemonic: (f.mnemonic ?? '').trim(),
       answerSummary: f.answerSummary.trim(),
       rubricPoints,
       pitfalls: splitLines(f.pitfalls),
@@ -178,6 +182,7 @@ function buildUpdatedPayload(original: Record<string, any>, edit: EditState): Re
   return {
     ...original,
     prompt: f.prompt.trim(),
+    mnemonic: (f.mnemonic ?? '').trim(),
     answer: f.answer.trim(),
     keyPoints: splitLines(f.keyPoints),
     notes: f.notes.trim(),
@@ -200,6 +205,9 @@ export function DecksPage() {
   const [expandedId, setExpandedId] = useState<string | null>(null)
   const [editState, setEditState] = useState<EditState | null>(null)
   const [savingEdit, setSavingEdit] = useState(false)
+  const [optimizingId, setOptimizingId] = useState<string | null>(null)
+  const [batchOptimizing, setBatchOptimizing] = useState<{ done: number; total: number } | null>(null)
+  const batchCancelRef = useRef(false)
   const [busySession, setBusySession] = useState(false)
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
@@ -326,6 +334,70 @@ export function DecksPage() {
       setError(e.message ?? '创建抽查会话失败')
     } finally {
       setBusySession(false)
+    }
+  }
+
+  async function handleOptimizeItem(item: KnowledgeItemDto) {
+    if (optimizingId || batchOptimizing) return
+    try {
+      setOptimizingId(item.id)
+      setError('')
+      setMessage('')
+      const updated = await api.optimizeItemMemory(item.id)
+      setItems((prev) => prev.map((it) => (it.id === item.id ? updated : it)))
+      setMessage(`已将「${item.title}」优化为易背诵结构`)
+    } catch (e: any) {
+      setError(e?.message ?? 'AI 优化失败')
+    } finally {
+      setOptimizingId(null)
+    }
+  }
+
+  async function handleBatchOptimizeDeck() {
+    if (batchOptimizing || optimizingId || items.length === 0) return
+    const ok = confirm(`确定要调用 DeepSeek 将当前卡组的 ${items.length} 张卡片全部优化为易背版（含记忆口诀与分层要点）吗？预计需要数十秒。`)
+    if (!ok) return
+
+    const targets = [...items]
+    batchCancelRef.current = false
+    setError('')
+    setMessage('')
+    setBatchOptimizing({ done: 0, total: targets.length })
+
+    let cursor = 0
+    let succeeded = 0
+    let failed = 0
+    let firstError = ''
+
+    const worker = async () => {
+      while (!batchCancelRef.current) {
+        const idx = cursor++
+        if (idx >= targets.length) break
+        const target = targets[idx]
+        try {
+          const updated = await api.optimizeItemMemory(target.id)
+          succeeded++
+          setItems((prev) => prev.map((it) => (it.id === target.id ? updated : it)))
+        } catch (e: any) {
+          failed++
+          if (!firstError) firstError = e?.message ?? '未知错误'
+        } finally {
+          setBatchOptimizing((prev) => (prev ? { ...prev, done: prev.done + 1 } : null))
+        }
+      }
+    }
+
+    await Promise.all([worker(), worker()])
+    const cancelled = batchCancelRef.current
+    setBatchOptimizing(null)
+
+    if (cancelled) {
+      setMessage(`已取消批量优化：已完成 ${succeeded} 条${failed > 0 ? `，失败 ${failed} 条` : ''}`)
+    } else if (failed > 0) {
+      setMessage(`批量优化完成：成功 ${succeeded} 条，失败 ${failed} 条`)
+      if (firstError) setError(`部分卡片优化失败：${firstError}`)
+    } else {
+      setMessage(`批量优化完成：已成功优化全部 ${succeeded} 张卡片`)
     }
   }
 
@@ -519,7 +591,30 @@ export function DecksPage() {
                   )
                 })}
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {batchOptimizing ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      batchCancelRef.current = true
+                    }}
+                    className="dt-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold"
+                    style={{ borderColor: 'var(--accent)', color: 'var(--accent)' }}
+                  >
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    优化中 {batchOptimizing.done}/{batchOptimizing.total}（取消）
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={Boolean(optimizingId) || items.length === 0}
+                    onClick={() => void handleBatchOptimizeDeck()}
+                    className="dt-btn-secondary inline-flex items-center gap-1 px-3 py-1.5 text-xs"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
+                    批量优化本组
+                  </button>
+                )}
                 <button
                   type="button"
                   disabled={selectedDeck.totalCount === 0}
@@ -668,11 +763,17 @@ export function DecksPage() {
                                   placeholder="问题"
                                   className="dt-input w-full px-3 py-1.5 text-xs"
                                 />
+                                <input
+                                  value={editState.fields.mnemonic ?? ''}
+                                  onChange={(e) => setEditField('mnemonic', e.target.value)}
+                                  placeholder="记忆口诀 / 框架（可选）"
+                                  className="dt-input w-full px-3 py-1.5 text-xs"
+                                />
                                 <textarea
                                   value={editState.fields.answerSummary}
                                   onChange={(e) => setEditField('answerSummary', e.target.value)}
-                                  rows={4}
-                                  placeholder="参考答案精要"
+                                  rows={7}
+                                  placeholder="参考答案（支持 Markdown 分点与 **加粗重点**）"
                                   className="dt-input w-full px-3 py-1.5 text-xs"
                                 />
                                 <textarea
@@ -752,11 +853,17 @@ export function DecksPage() {
                                     placeholder="题目 / 提示"
                                     className="dt-input w-full px-3 py-1.5 text-xs"
                                   />
+                                  <input
+                                    value={editState.fields.mnemonic ?? ''}
+                                    onChange={(e) => setEditField('mnemonic', e.target.value)}
+                                    placeholder="记忆口诀 / 框架（可选）"
+                                    className="dt-input w-full px-3 py-1.5 text-xs"
+                                  />
                                   <textarea
                                     value={editState.fields.answer}
                                     onChange={(e) => setEditField('answer', e.target.value)}
-                                    rows={4}
-                                    placeholder="参考答案"
+                                    rows={7}
+                                    placeholder="参考答案（支持 Markdown 分点与 **加粗重点**）"
                                     className="dt-input w-full px-3 py-1.5 text-xs"
                                   />
                                   <textarea
@@ -815,6 +922,19 @@ export function DecksPage() {
                                 ))}
                               </div>
                               <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={Boolean(optimizingId) || Boolean(batchOptimizing)}
+                                  onClick={() => void handleOptimizeItem(it)}
+                                  className="dt-btn-secondary inline-flex items-center gap-1 px-2.5 py-1 text-xs disabled:opacity-50"
+                                >
+                                  {optimizingId === it.id ? (
+                                    <Loader2 className="w-3 h-3 animate-spin" style={{ color: 'var(--accent)' }} />
+                                  ) : (
+                                    <Sparkles className="w-3 h-3" style={{ color: 'var(--accent)' }} />
+                                  )}
+                                  {optimizingId === it.id ? '优化中...' : 'AI 优化易背版'}
+                                </button>
                                 <button
                                   type="button"
                                   onClick={() => setEditState(buildEditState(it))}

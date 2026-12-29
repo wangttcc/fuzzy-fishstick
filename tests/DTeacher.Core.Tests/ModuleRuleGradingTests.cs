@@ -137,16 +137,43 @@ public sealed class ModuleRuleGradingTests
         {
             Question = "解释 DI 三种生命周期",
             AnswerSummary = "SECRET_ANSWER_SUMMARY",
+            Mnemonic = "SECRET_MNEMONIC",
             RubricPoints = [new("三种生命周期", "Transient Scoped Singleton", 1.0)],
             Pitfalls = ["SECRET_PITFALL"]
         });
 
         var javaQuiz = JsonSerializer.Serialize(java.GenerateQuiz("DI", payload, QuizType.OpenQa));
         Assert.DoesNotContain("SECRET_ANSWER_SUMMARY", javaQuiz);
+        Assert.DoesNotContain("SECRET_MNEMONIC", javaQuiz);
         Assert.DoesNotContain("SECRET_PITFALL", javaQuiz);
 
         var csharpEval = await csharp.EvaluateAsync("DI", payload, QuizType.OpenQa, "my answer", 0, _offlineAi);
         Assert.True(csharpEval.IsSelfEvalFallback);
         Assert.False(csharpEval.UsedLlm);
+    }
+
+    [Fact]
+    public void QaAndGenericModules_NormalizePayload_PreservesMnemonicAndBackwardCompatible()
+    {
+        var java = new JavaQaModule();
+        var generic = new CustomGenericModule();
+
+        var jsonOpts = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
+
+        var javaWithMnemonic = java.NormalizeImportPayload("""{"question":"如何保证线程安全？","answerSummary":"核心结论\n1. **断共享**","mnemonic":"三条件破其一"}""");
+        var javaParsed = JsonSerializer.Deserialize<RubricQaPayload>(javaWithMnemonic, jsonOpts)!;
+        Assert.Equal("三条件破其一", javaParsed.Mnemonic);
+
+        var oldJava = java.NormalizeImportPayload("""{"question":"旧题","answerSummary":"旧答案"}""");
+        var oldJavaParsed = JsonSerializer.Deserialize<RubricQaPayload>(oldJava, jsonOpts)!;
+        Assert.Equal(string.Empty, oldJavaParsed.Mnemonic);
+
+        var genericWithMnemonic = generic.NormalizeImportPayload("""{"prompt":"问","answer":"答","mnemonic":"口诀"}""");
+        var genericParsed = JsonSerializer.Deserialize<GenericPayload>(genericWithMnemonic, jsonOpts)!;
+        Assert.Equal("口诀", genericParsed.Mnemonic);
+
+        var oldGeneric = generic.NormalizeImportPayload("""{"prompt":"旧问","answer":"旧答"}""");
+        var oldGenericParsed = JsonSerializer.Deserialize<GenericPayload>(oldGeneric, jsonOpts)!;
+        Assert.Equal(string.Empty, oldGenericParsed.Mnemonic);
     }
 }

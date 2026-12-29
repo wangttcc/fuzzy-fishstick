@@ -200,6 +200,11 @@ export const api = {
       ? localBackend.updateItem(id, body)
       : request<KnowledgeItemDto>(`/api/items/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
 
+  optimizeItemMemory: (id: string): Promise<KnowledgeItemDto> =>
+    isStandaloneMode()
+      ? localBackend.optimizeItemMemory(id)
+      : request<KnowledgeItemDto>(`/api/items/${id}/optimize-memory`, { method: 'POST' }),
+
   quickReviewItem: (id: string, finalRating: number, durationMs = 0) =>
     isStandaloneMode()
       ? localBackend.quickReviewItem(id, finalRating, durationMs)
