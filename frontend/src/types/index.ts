@@ -306,3 +306,13 @@ export interface StudyPlanConfig {
   completedTaskKeys: string[]
   updatedAt: string
 }
+
+export interface ActiveSessionSummary {
+  id: string
+  mode: string
+  deckId?: string | null
+  deckName?: string | null
+  totalCount: number
+  completedCount: number
+  startedAt: string
+}

@@ -9,8 +9,12 @@ import {
 } from 'react'
 import { api, streamFollowup } from '../api/client'
 import { getRuntimeScopeKey, subscribeRuntimeConfig } from '../api/runtimeConfig'
-import type { AnswerResponse, ChatMessage, EvaluationResult } from '../types'
-import { getActiveStudySessionId } from '../utils/studyNav'
+import type { ActiveSessionSummary, AnswerResponse, ChatMessage, EvaluationResult } from '../types'
+import {
+  clearStudyDraftBySessionId,
+  getActiveStudySessionId,
+  setActiveStudySessionId as persistActiveStudySessionId,
+} from '../utils/studyNav'
 
 export interface StudyItemRuntime {
   submitting: boolean
@@ -36,6 +40,9 @@ function makeKey(sessionId: string, itemId: string): string {
 
 interface StudyRuntimeContextValue {
   activeSessionId: string | null
+  activeSession: ActiveSessionSummary | null
+  refreshActiveSession: () => Promise<ActiveSessionSummary | null>
+  abandonActiveSession: (sessionId?: string) => Promise<void>
   getItemRuntime: (sessionId: string, itemId: string) => StudyItemRuntime
   clearItemRuntime: (sessionId: string, itemId: string) => void
   runSubmitAnswer: (
@@ -67,17 +74,61 @@ export function StudyRuntimeProvider({ children }: { children: ReactNode }) {
   const [activeSessionId, setActiveSessionId] = useState<string | null>(() =>
     getActiveStudySessionId()
   )
+  const [activeSession, setActiveSession] = useState<ActiveSessionSummary | null>(null)
   const [runtimes, setRuntimes] = useState<Record<string, StudyItemRuntime>>({})
 
   const scopeKeyRef = useRef<string>(getRuntimeScopeKey())
   const epochRef = useRef(0)
   const abortsRef = useRef<Map<string, AbortController>>(new Map())
 
+  const refreshActiveSession = useCallback(async (): Promise<ActiveSessionSummary | null> => {
+    const epoch = epochRef.current
+    try {
+      const res = await api.getActiveSession()
+      if (epoch !== epochRef.current) return null
+      const session = res?.session ?? null
+      setActiveSession(session)
+      if (session) {
+        persistActiveStudySessionId(session.id)
+        setActiveSessionId(session.id)
+      } else {
+        persistActiveStudySessionId(null)
+        setActiveSessionId(null)
+      }
+      return session
+    } catch {
+      return null
+    }
+  }, [])
+
+  const abandonActiveSession = useCallback(async (sessionId?: string) => {
+    const targetId = sessionId ?? activeSession?.id ?? activeSessionId ?? getActiveStudySessionId()
+    if (!targetId) {
+      setActiveSession(null)
+      persistActiveStudySessionId(null)
+      setActiveSessionId(null)
+      return
+    }
+    try {
+      await api.abandonSession(targetId)
+    } catch {
+      // Ignore if already finished/deleted
+    }
+    clearStudyDraftBySessionId(targetId)
+    if (getActiveStudySessionId() === targetId || activeSession?.id === targetId) {
+      persistActiveStudySessionId(null)
+      setActiveSessionId(null)
+      setActiveSession(null)
+    }
+    await refreshActiveSession()
+  }, [activeSession, activeSessionId, refreshActiveSession])
+
   useEffect(() => {
     const syncSession = () => setActiveSessionId(getActiveStudySessionId())
     window.addEventListener('dteacher-active-session-changed', syncSession)
+    void refreshActiveSession()
     return () => window.removeEventListener('dteacher-active-session-changed', syncSession)
-  }, [])
+  }, [refreshActiveSession])
 
   useEffect(() => {
     return subscribeRuntimeConfig((cfg) => {
@@ -88,9 +139,11 @@ export function StudyRuntimeProvider({ children }: { children: ReactNode }) {
       abortsRef.current.forEach((ac) => ac.abort())
       abortsRef.current.clear()
       setRuntimes({})
+      setActiveSession(null)
       setActiveSessionId(getActiveStudySessionId())
+      void refreshActiveSession()
     })
-  }, [])
+  }, [refreshActiveSession])
 
   const patchRuntime = useCallback((key: string, updater: (prev: StudyItemRuntime) => StudyItemRuntime) => {
     setRuntimes((prev) => ({
@@ -226,6 +279,9 @@ export function StudyRuntimeProvider({ children }: { children: ReactNode }) {
     <StudyRuntimeContext.Provider
       value={{
         activeSessionId,
+        activeSession,
+        refreshActiveSession,
+        abandonActiveSession,
         getItemRuntime,
         clearItemRuntime,
         runSubmitAnswer,

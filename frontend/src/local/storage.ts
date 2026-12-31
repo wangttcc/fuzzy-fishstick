@@ -304,6 +304,13 @@ export async function getSession(id: string): Promise<LocalSession | undefined> 
   return txPromise<LocalSession | undefined>(db, 'sessions', 'readonly', (s) => s.get(id))
 }
 
+export async function listSessions(): Promise<LocalSession[]> {
+  await ensureInitialized()
+  const db = await openDb()
+  if (!db || useFallback) return readFallback().sessions
+  return txPromise<LocalSession[]>(db, 'sessions', 'readonly', (s) => s.getAll())
+}
+
 export async function putSession(session: LocalSession): Promise<void> {
   await ensureInitialized()
   const db = await openDb()

@@ -23,7 +23,9 @@ import { MarkdownContent } from '../components/MarkdownContent'
 import { useCompanion } from '../context/CompanionContext'
 import { useStudyRuntime } from '../context/StudyRuntimeContext'
 import {
+  clearStudyDraftBySessionId,
   getActiveStudySessionId,
+  getStudyDraftStoragePrefix,
   getStudyReturnTarget,
   saveStudyReturnTarget,
   setActiveStudySessionId,
@@ -63,21 +65,21 @@ interface StudyDraft {
   updatedAt?: number
 }
 
-const DRAFT_PREFIX = 'dteacher_study_draft:'
 const MAX_STUDY_DRAFTS = 5
 
 function getStudyDraftKey(sessionId: string): string {
-  return `${DRAFT_PREFIX}${sessionId}`
+  return `${getStudyDraftStoragePrefix()}${sessionId}`
 }
 
 function pruneStudyDrafts(): void {
   try {
+    const prefix = getStudyDraftStoragePrefix()
     const entries: { key: string; updatedAt: number }[] = []
-    for (let i = 0; i < sessionStorage.length; i++) {
-      const k = sessionStorage.key(i)
-      if (!k || !k.startsWith(DRAFT_PREFIX)) continue
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i)
+      if (!k || !k.startsWith(prefix)) continue
       try {
-        const parsed = JSON.parse(sessionStorage.getItem(k) || '{}')
+        const parsed = JSON.parse(localStorage.getItem(k) || '{}')
         entries.push({ key: k, updatedAt: typeof parsed?.updatedAt === 'number' ? parsed.updatedAt : 0 })
       } catch {
         entries.push({ key: k, updatedAt: 0 })
@@ -86,7 +88,7 @@ function pruneStudyDrafts(): void {
     if (entries.length > MAX_STUDY_DRAFTS) {
       entries.sort((a, b) => a.updatedAt - b.updatedAt)
       for (const e of entries.slice(0, entries.length - MAX_STUDY_DRAFTS)) {
-        sessionStorage.removeItem(e.key)
+        localStorage.removeItem(e.key)
       }
     }
   } catch {
@@ -96,7 +98,9 @@ function pruneStudyDrafts(): void {
 
 function readStudyDraft(sessionId: string): StudyDraft | null {
   try {
-    const raw = sessionStorage.getItem(getStudyDraftKey(sessionId))
+    const raw =
+      localStorage.getItem(getStudyDraftKey(sessionId)) ??
+      sessionStorage.getItem(`dteacher_study_draft:${sessionId}`)
     if (!raw) return null
     const parsed = JSON.parse(raw) as Partial<StudyDraft>
     if (!parsed || typeof parsed.itemId !== 'string' || typeof parsed.activeQuizType !== 'string') {
@@ -125,7 +129,7 @@ function readStudyDraft(sessionId: string): StudyDraft | null {
 
 function writeStudyDraft(sessionId: string, draft: StudyDraft): void {
   try {
-    sessionStorage.setItem(getStudyDraftKey(sessionId), JSON.stringify({ ...draft, updatedAt: Date.now() }))
+    localStorage.setItem(getStudyDraftKey(sessionId), JSON.stringify({ ...draft, updatedAt: Date.now() }))
     pruneStudyDrafts()
   } catch {
     // ignore storage quota/privacy errors
@@ -133,11 +137,7 @@ function writeStudyDraft(sessionId: string, draft: StudyDraft): void {
 }
 
 function clearStudyDraft(sessionId: string): void {
-  try {
-    sessionStorage.removeItem(getStudyDraftKey(sessionId))
-  } catch {
-    // ignore
-  }
+  clearStudyDraftBySessionId(sessionId)
 }
 
 export function StudyPage() {
@@ -145,8 +145,17 @@ export function StudyPage() {
   const navigate = useNavigate()
   const location = useLocation()
   const { triggerCorrect, triggerWrong, incrementTodayCompleted } = useCompanion()
-  const { getItemRuntime, clearItemRuntime, runSubmitAnswer, runFollowup } = useStudyRuntime()
+  const {
+    getItemRuntime,
+    clearItemRuntime,
+    runSubmitAnswer,
+    runFollowup,
+    refreshActiveSession,
+    abandonActiveSession,
+  } = useStudyRuntime()
   const returnTarget = getStudyReturnTarget(sessionId, location.state)
+  const [leaveConfirmOpen, setLeaveConfirmOpen] = useState(false)
+  const [leavingActionBusy, setLeavingActionBusy] = useState(false)
 
   const [data, setData] = useState<SessionNextResponse | null>(null)
   const [answer, setAnswer] = useState('')
@@ -266,10 +275,12 @@ export function StudyPage() {
         }
         resetQuestionState()
         setData(next)
+        void refreshActiveSession()
         return
       }
 
       setActiveStudySessionId(sessionId)
+      void refreshActiveSession()
 
       if (savedDraft && next.item && savedDraft.itemId === next.item.id) {
         stopVoice()
@@ -682,7 +693,10 @@ export function StudyPage() {
       <div className="dt-panel p-3.5 md:p-4 flex items-center gap-3 md:gap-4">
         <button
           type="button"
-          onClick={() => navigate(returnTarget.returnTo)}
+          onClick={() => {
+            if (data.done) navigate(returnTarget.returnTo)
+            else setLeaveConfirmOpen(true)
+          }}
           title={returnTarget.returnLabel}
           className="dt-btn-secondary inline-flex items-center gap-1 px-2.5 py-1.5 text-xs shrink-0"
         >
@@ -1112,6 +1126,77 @@ export function StudyPage() {
                   </button>
                 )
               })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Leave confirmation modal */}
+      {leaveConfirmOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/45"
+          role="dialog"
+          aria-modal="true"
+          aria-label="暂时离开本轮抽查"
+          onClick={() => {
+            if (!leavingActionBusy) setLeaveConfirmOpen(false)
+          }}
+        >
+          <div
+            className="dt-panel w-full max-w-md p-5 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="space-y-1.5">
+              <h2 className="text-lg font-extrabold dt-heading">暂时离开本轮抽查？</h2>
+              <p className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                当前已完成 <b style={{ color: 'var(--text-primary)' }}>{data.completedCount} / {data.totalCount}</b> 题。
+                选择「暂存并返回」会自动保留本轮进度和当前题目草稿，下次可随时从首页继续；选择「结束本轮」则会结束并清空本次队列。
+              </p>
+            </div>
+            <div className="flex flex-wrap justify-end gap-2">
+              <button
+                type="button"
+                disabled={leavingActionBusy}
+                onClick={async () => {
+                  try {
+                    setLeavingActionBusy(true)
+                    await abandonActiveSession(sessionId)
+                    setLeaveConfirmOpen(false)
+                    navigate(returnTarget.returnTo)
+                  } finally {
+                    setLeavingActionBusy(false)
+                  }
+                }}
+                className="dt-btn-secondary px-3.5 py-2 text-xs font-bold"
+                style={{ color: 'var(--danger)' }}
+              >
+                结束本轮
+              </button>
+              <button
+                type="button"
+                disabled={leavingActionBusy}
+                onClick={async () => {
+                  try {
+                    setLeavingActionBusy(true)
+                    await refreshActiveSession()
+                    setLeaveConfirmOpen(false)
+                    navigate(returnTarget.returnTo)
+                  } finally {
+                    setLeavingActionBusy(false)
+                  }
+                }}
+                className="dt-btn-secondary px-3.5 py-2 text-xs font-bold"
+              >
+                暂存并返回
+              </button>
+              <button
+                type="button"
+                disabled={leavingActionBusy}
+                onClick={() => setLeaveConfirmOpen(false)}
+                className="dt-btn-primary px-4 py-2 text-xs font-bold"
+              >
+                继续做题
+              </button>
             </div>
           </div>
         </div>

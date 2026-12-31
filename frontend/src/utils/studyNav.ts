@@ -1,11 +1,33 @@
+import { getRuntimeScopeKey } from '../api/runtimeConfig'
+
 export interface ReturnTarget {
   returnTo: string
   returnLabel: string
 }
 
-const RETURN_PREFIX = 'dteacher_study_return:'
-const ACTIVE_SESSION_KEY = 'dteacher_last_session_id'
 const MAX_RETURN_ENTRIES = 10
+
+function getReturnPrefix(): string {
+  return `dteacher_study_return:${getRuntimeScopeKey()}:`
+}
+
+function getActiveSessionKey(): string {
+  return `dteacher_last_session_id:${getRuntimeScopeKey()}`
+}
+
+export function getStudyDraftStoragePrefix(): string {
+  return `dteacher_study_draft:${getRuntimeScopeKey()}:`
+}
+
+export function clearStudyDraftBySessionId(sessionId: string): void {
+  if (!sessionId) return
+  try {
+    localStorage.removeItem(`${getStudyDraftStoragePrefix()}${sessionId}`)
+    sessionStorage.removeItem(`dteacher_study_draft:${sessionId}`)
+  } catch {
+    // ignore
+  }
+}
 
 export const DEFAULT_RETURN_TARGET: ReturnTarget = {
   returnTo: '/',
@@ -24,15 +46,16 @@ export function getReturnLabelForPath(path: string): string {
 export function saveStudyReturnTarget(sessionId: string, target: ReturnTarget): void {
   if (!sessionId) return
   try {
-    const key = `${RETURN_PREFIX}${sessionId}`
-    sessionStorage.setItem(key, JSON.stringify({ ...target, ts: Date.now() }))
+    const prefix = getReturnPrefix()
+    const key = `${prefix}${sessionId}`
+    localStorage.setItem(key, JSON.stringify({ ...target, ts: Date.now() }))
 
     const entries: { key: string; ts: number }[] = []
-    for (let i = 0; i < sessionStorage.length; i++) {
-      const k = sessionStorage.key(i)
-      if (!k || !k.startsWith(RETURN_PREFIX)) continue
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i)
+      if (!k || !k.startsWith(prefix)) continue
       try {
-        const parsed = JSON.parse(sessionStorage.getItem(k) || '{}')
+        const parsed = JSON.parse(localStorage.getItem(k) || '{}')
         entries.push({ key: k, ts: typeof parsed?.ts === 'number' ? parsed.ts : 0 })
       } catch {
         entries.push({ key: k, ts: 0 })
@@ -42,7 +65,7 @@ export function saveStudyReturnTarget(sessionId: string, target: ReturnTarget): 
       entries.sort((a, b) => a.ts - b.ts)
       const excess = entries.slice(0, entries.length - MAX_RETURN_ENTRIES)
       for (const e of excess) {
-        sessionStorage.removeItem(e.key)
+        localStorage.removeItem(e.key)
       }
     }
   } catch {
@@ -66,7 +89,9 @@ export function getStudyReturnTarget(sessionId: string | undefined, state: any):
   }
   if (sessionId) {
     try {
-      const raw = sessionStorage.getItem(`${RETURN_PREFIX}${sessionId}`)
+      const raw =
+        localStorage.getItem(`${getReturnPrefix()}${sessionId}`) ??
+        sessionStorage.getItem(`dteacher_study_return:${sessionId}`)
       if (raw) {
         const parsed = JSON.parse(raw) as Partial<ReturnTarget>
         if (typeof parsed.returnTo === 'string' && parsed.returnTo.startsWith('/')) {
@@ -88,7 +113,7 @@ export function getStudyReturnTarget(sessionId: string | undefined, state: any):
 
 export function getActiveStudySessionId(): string | null {
   try {
-    const v = sessionStorage.getItem(ACTIVE_SESSION_KEY)
+    const v = localStorage.getItem(getActiveSessionKey())
     return v && v.trim() ? v.trim() : null
   } catch {
     return null
@@ -97,10 +122,11 @@ export function getActiveStudySessionId(): string | null {
 
 export function setActiveStudySessionId(sessionId: string | null): void {
   try {
+    const key = getActiveSessionKey()
     if (sessionId && sessionId.trim()) {
-      sessionStorage.setItem(ACTIVE_SESSION_KEY, sessionId.trim())
+      localStorage.setItem(key, sessionId.trim())
     } else {
-      sessionStorage.removeItem(ACTIVE_SESSION_KEY)
+      localStorage.removeItem(key)
     }
     window.dispatchEvent(new Event('dteacher-active-session-changed'))
   } catch {

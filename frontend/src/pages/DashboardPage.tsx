@@ -19,6 +19,7 @@ import { getModeLabel, getTodayPlanSummary, type TodayPlanTaskItem } from '../ut
 import { Heatmap } from '../components/Heatmap'
 import { WhaleProgressBar } from '../components/WhaleProgressBar'
 import { useCompanion } from '../context/CompanionContext'
+import { useStudyRuntime } from '../context/StudyRuntimeContext'
 import { saveStudyReturnTarget, setActiveStudySessionId } from '../utils/studyNav'
 
 const moduleLabel: Record<string, string> = {
@@ -32,6 +33,7 @@ const moduleLabel: Record<string, string> = {
 export function DashboardPage() {
   const navigate = useNavigate()
   const { setTodayCompleted, setDailyGoal, dailyGoal } = useCompanion()
+  const { activeSession, refreshActiveSession, abandonActiveSession } = useStudyRuntime()
   const [overview, setOverview] = useState<StatsOverview | null>(null)
   const [decks, setDecks] = useState<DeckSummary[]>([])
   const [plan, setPlan] = useState<StudyPlanConfig | null>(null)
@@ -40,6 +42,7 @@ export function DashboardPage() {
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
+    void refreshActiveSession()
     Promise.all([
       api.getOverview(),
       api.getDecks(),
@@ -61,10 +64,17 @@ export function DashboardPage() {
         if (st?.preferences?.dailyNewLimit) setDailyGoal(st.preferences.dailyNewLimit)
       })
       .catch((e) => setError(e.message))
-  }, [setTodayCompleted, setDailyGoal])
+  }, [setTodayCompleted, setDailyGoal, refreshActiveSession])
 
   const deckNameMap = useMemo(() => new Map(decks.map((d) => [d.id, d.name])), [decks])
   const todayPlan = useMemo(() => (plan ? getTodayPlanSummary(plan) : null), [plan])
+
+  function resumeSession(id: string) {
+    const returnState = { returnTo: '/', returnLabel: '返回学习计划' }
+    saveStudyReturnTarget(id, returnState)
+    setActiveStudySessionId(id)
+    navigate(`/study/${id}`, { state: returnState })
+  }
 
   async function startSession(
     mode: string,
@@ -72,6 +82,16 @@ export function DashboardPage() {
     updateFsrs = true,
     opts?: { limit?: number; mistakesOnly?: boolean }
   ) {
+    // Smart resume: do not overwrite an unfinished session of the same mode & deck
+    if (
+      activeSession &&
+      !opts?.mistakesOnly &&
+      activeSession.mode === mode &&
+      (activeSession.deckId ?? undefined) === (deckId ?? undefined)
+    ) {
+      resumeSession(activeSession.id)
+      return
+    }
     try {
       setBusy(true)
       setError('')
@@ -85,6 +105,7 @@ export function DashboardPage() {
       const returnState = { returnTo: '/', returnLabel: '返回学习计划' }
       saveStudyReturnTarget(res.id, returnState)
       setActiveStudySessionId(res.id)
+      void refreshActiveSession()
       navigate(`/study/${res.id}`, { state: returnState })
     } catch (e: any) {
       setError(e.message ?? '创建会话失败')
@@ -216,6 +237,44 @@ export function DashboardPage() {
       {error && (
         <div className="dt-panel p-3 text-sm" style={{ backgroundColor: 'var(--danger-soft)', color: 'var(--danger)' }}>
           {error}
+        </div>
+      )}
+
+      {/* Active unfinished session resume banner */}
+      {activeSession && (
+        <div
+          className="dt-panel p-4 flex flex-wrap items-center justify-between gap-3"
+          style={{
+            backgroundColor: 'var(--accent-soft)',
+            borderColor: 'var(--accent)',
+          }}
+        >
+          <div className="space-y-0.5 min-w-0">
+            <div className="font-extrabold text-sm dt-heading">
+              你有进行中的抽查（{getModeLabel(activeSession.mode)}
+              {activeSession.deckName ? ` · ${activeSession.deckName}` : ''}）
+            </div>
+            <div className="text-xs" style={{ color: 'var(--text-secondary)' }}>
+              已完成 <b style={{ color: 'var(--text-primary)' }}>{activeSession.completedCount}</b> / {activeSession.totalCount} 题，当前题草稿已自动保留。
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => void abandonActiveSession(activeSession.id)}
+              className="dt-btn-secondary px-3 py-1.5 text-xs font-bold"
+              style={{ color: 'var(--danger)' }}
+            >
+              放弃本轮
+            </button>
+            <button
+              type="button"
+              onClick={() => resumeSession(activeSession.id)}
+              className="dt-btn-primary px-4 py-1.5 text-xs font-bold"
+            >
+              继续抽查 →
+            </button>
+          </div>
         </div>
       )}
 

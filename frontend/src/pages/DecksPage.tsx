@@ -21,6 +21,7 @@ import { api } from '../api/client'
 import type { DeckSummary, KnowledgeItemDto, LearningModuleMeta } from '../types'
 import { getModuleView } from '../modules/registry'
 import { useOptimizeJob } from '../context/OptimizeJobContext'
+import { useStudyRuntime } from '../context/StudyRuntimeContext'
 import { saveStudyReturnTarget, setActiveStudySessionId } from '../utils/studyNav'
 
 type StateFilter = 'all' | 'new' | 'review' | 'weak'
@@ -246,6 +247,7 @@ export function DecksPage() {
     cancelBatchOptimize,
     subscribeOptimizedItem,
   } = useOptimizeJob()
+  const { activeSession, refreshActiveSession } = useStudyRuntime()
 
   const [decks, setDecks] = useState<DeckSummary[]>([])
   const [modules, setModules] = useState<LearningModuleMeta[]>([])
@@ -458,6 +460,13 @@ export function DecksPage() {
 
   async function handleStartDeckQuiz() {
     if (!selectedDeckId || busySession) return
+    if (activeSession && activeSession.mode === 'Daily' && activeSession.deckId === selectedDeckId) {
+      const returnState = { returnTo: '/decks', returnLabel: '返回知识题库' }
+      saveStudyReturnTarget(activeSession.id, returnState)
+      setActiveStudySessionId(activeSession.id)
+      navigate(`/study/${activeSession.id}`, { state: returnState })
+      return
+    }
     try {
       setBusySession(true)
       setError('')
@@ -465,6 +474,7 @@ export function DecksPage() {
       const returnState = { returnTo: '/decks', returnLabel: '返回知识题库' }
       saveStudyReturnTarget(res.id, returnState)
       setActiveStudySessionId(res.id)
+      void refreshActiveSession()
       navigate(`/study/${res.id}`, { state: returnState })
     } catch (e: any) {
       setError(e.message ?? '创建抽查会话失败')

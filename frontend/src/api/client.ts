@@ -1,4 +1,5 @@
 import type {
+  ActiveSessionSummary,
   AgentStreamEvent,
   AiConnectionTestResult,
   AiUsageSummary,
@@ -321,6 +322,16 @@ export const api = {
           method: 'POST',
           body: JSON.stringify(body),
         }),
+
+  getActiveSession: (): Promise<{ session: ActiveSessionSummary | null }> =>
+    isStandaloneMode()
+      ? localBackend.getActiveSession()
+      : request<{ session: ActiveSessionSummary | null }>('/api/sessions/active'),
+
+  abandonSession: (sessionId: string): Promise<{ abandoned: boolean }> =>
+    isStandaloneMode()
+      ? localBackend.abandonSession(sessionId)
+      : request<{ abandoned: boolean }>(`/api/sessions/${sessionId}/abandon`, { method: 'POST' }),
 
   createSession: (body: {
     mode?: string

@@ -1,4 +1,5 @@
 import type {
+  ActiveSessionSummary,
   AiConnectionTestResult,
   AiUsageSummary,
   AnswerResponse,
@@ -46,6 +47,7 @@ import {
   listDecks,
   listItems,
   listReviewLogs,
+  listSessions,
   putDeck,
   putItem,
   putSession,
@@ -1041,6 +1043,43 @@ ${kpText}
     }
 
     return { imported, failed, createdDecks, errors }
+  },
+
+  async getActiveSession(): Promise<{ session: ActiveSessionSummary | null }> {
+    const [sessions, decks] = await Promise.all([listSessions(), listDecks()])
+    const cutoffMs = Date.now() - 7 * 24 * 60 * 60 * 1000
+    const candidates = sessions
+      .filter(
+        (s) =>
+          !s.finishedAt &&
+          s.completedCount < s.queueItemIds.length &&
+          s.queueItemIds.length > 0 &&
+          s.mode !== 'Review' &&
+          new Date(s.createdAt).getTime() >= cutoffMs
+      )
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+    const active = candidates[0]
+    if (!active) return { session: null }
+    const deckName = active.deckId ? decks.find((d) => d.id === active.deckId)?.name ?? null : null
+    return {
+      session: {
+        id: active.id,
+        mode: active.mode,
+        deckId: active.deckId ?? null,
+        deckName,
+        totalCount: active.queueItemIds.length,
+        completedCount: active.completedCount,
+        startedAt: active.createdAt,
+      },
+    }
+  },
+
+  async abandonSession(sessionId: string): Promise<{ abandoned: boolean }> {
+    const session = await getSession(sessionId)
+    if (!session) throw new Error('学习会话不存在')
+    session.finishedAt = session.finishedAt || new Date().toISOString()
+    await putSession(session)
+    return { abandoned: true }
   },
 
   async createSession(body: {

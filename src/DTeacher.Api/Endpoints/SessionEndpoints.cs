@@ -107,6 +107,65 @@ public static class SessionEndpoints
 
     public static void MapSessionEndpoints(this RouteGroupBuilder api)
     {
+        api.MapGet("/sessions/active", async (DTeacherDbContext db, CancellationToken ct) =>
+        {
+            var cutoff = DateTimeOffset.UtcNow.AddDays(-7);
+            var active = await db.StudySessions
+                .AsNoTracking()
+                .Where(s =>
+                    s.FinishedAt == null &&
+                    s.CompletedCount < s.TotalCount &&
+                    s.TotalCount > 0 &&
+                    s.Mode != StudyMode.Review &&
+                    s.StartedAt >= cutoff)
+                .OrderByDescending(s => s.StartedAt)
+                .FirstOrDefaultAsync(ct);
+
+            if (active is null)
+                return Results.Ok(new { session = (object?)null });
+
+            string? deckName = null;
+            if (!string.IsNullOrWhiteSpace(active.DeckId))
+            {
+                deckName = await db.Decks
+                    .AsNoTracking()
+                    .Where(d => d.Id == active.DeckId)
+                    .Select(d => d.Name)
+                    .FirstOrDefaultAsync(ct);
+            }
+
+            return Results.Ok(new
+            {
+                session = new
+                {
+                    active.Id,
+                    mode = active.Mode.ToString(),
+                    active.DeckId,
+                    deckName,
+                    active.TotalCount,
+                    active.CompletedCount,
+                    active.StartedAt
+                }
+            });
+        });
+
+        api.MapPost("/sessions/{id}/abandon", async (
+            string id,
+            DTeacherDbContext db,
+            IMemoryCache cache,
+            CancellationToken ct) =>
+        {
+            var session = await db.StudySessions.FirstOrDefaultAsync(s => s.Id == id, ct);
+            if (session is null)
+                return Results.NotFound(new { error = "抽查会话不存在。" });
+
+            session.FinishedAt ??= DateTimeOffset.UtcNow;
+            await db.SaveChangesAsync(ct);
+            cache.Remove($"session:{id}");
+
+            return Results.Ok(new { abandoned = true });
+        });
+
         api.MapPost("/sessions", async (
             CreateSessionRequest req,
             DTeacherDbContext db,

@@ -62,7 +62,7 @@ export function Layout() {
   const { activeJob, cards } = useImportJob()
   const { busy: agentBusy } = useAgentChat()
   const { batchJob } = useOptimizeJob()
-  const { activeSessionId } = useStudyRuntime()
+  const { activeSessionId, activeSession } = useStudyRuntime()
   const [sheetOpen, setSheetOpen] = useState(false)
   const [moreMenuOpen, setMoreMenuOpen] = useState(false)
   const [launchingStudy, setLaunchingStudy] = useState(false)
@@ -262,9 +262,9 @@ export function Layout() {
           </nav>
 
           {/* Continue active study session pill */}
-          {activeSessionId && !location.pathname.startsWith('/study/') && (
+          {(activeSession?.id ?? activeSessionId) && !location.pathname.startsWith('/study/') && (
             <NavLink
-              to={`/study/${activeSessionId}`}
+              to={`/study/${activeSession?.id ?? activeSessionId}`}
               className="block p-2.5 text-xs transition"
               style={{
                 backgroundColor: 'var(--bg-surface)',
@@ -277,7 +277,9 @@ export function Layout() {
               <div className="flex items-center justify-between gap-1.5 font-bold">
                 <span className="inline-flex items-center gap-1.5 truncate">
                   <PenLine className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
-                  继续进行中的抽查
+                  {activeSession
+                    ? `继续抽查 ${activeSession.completedCount}/${activeSession.totalCount}`
+                    : '继续进行中的抽查'}
                 </span>
                 <span style={{ color: 'var(--accent)' }}>→</span>
               </div>
