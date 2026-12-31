@@ -333,7 +333,7 @@ export function StudyPlanPage() {
                 自定义学习计划与日程
               </h1>
               <p className="text-xs mt-0.5 truncate" style={{ color: 'var(--text-secondary)' }}>
-                自由安排周一至周日的学习任务、每日目标与阶段倒计时
+                安排每日任务、目标倒计时与提醒
               </p>
             </div>
           </div>
@@ -836,7 +836,7 @@ export function StudyPlanPage() {
           </button>
         </div>
 
-        <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+        <div className="flex flex-wrap items-center gap-5 text-xs">
           <label className="inline-flex items-center gap-2 font-semibold cursor-pointer">
             <input
               type="checkbox"
@@ -849,7 +849,7 @@ export function StudyPlanPage() {
               }
               className="accent-current w-4 h-4"
             />
-            开启日程与未学提醒
+            开启提醒
           </label>
 
           <label className="inline-flex items-center gap-2 font-semibold cursor-pointer">
@@ -864,7 +864,7 @@ export function StudyPlanPage() {
               }
               className="accent-current w-4 h-4"
             />
-            播放轻提示音
+            提示音
           </label>
 
           <label className="inline-flex items-center gap-2 font-semibold cursor-pointer">
@@ -882,13 +882,13 @@ export function StudyPlanPage() {
               }
               className="accent-current w-4 h-4"
             />
-            系统桌面通知
+            桌面通知
           </label>
+        </div>
 
-          <div />
-
-          <label className="space-y-1 sm:col-span-2">
-            <span style={{ color: 'var(--text-secondary)' }}>每日未完成汇总提醒时间</span>
+        <div className="grid sm:grid-cols-2 gap-3 text-xs">
+          <label className="space-y-1">
+            <span style={{ color: 'var(--text-secondary)' }}>每日未完成汇总时间</span>
             <input
               type="time"
               value={reminderCfg.dailySummaryTime}
@@ -905,7 +905,7 @@ export function StudyPlanPage() {
             />
           </label>
 
-          <label className="space-y-1 sm:col-span-2">
+          <label className="space-y-1">
             <span style={{ color: 'var(--text-secondary)' }}>任务提前提醒</span>
             <select
               value={reminderCfg.advanceMinutes}
@@ -920,7 +920,7 @@ export function StudyPlanPage() {
               }
               className="dt-input w-full px-2.5 py-1.5"
             >
-              <option value={0}>到点准时提醒</option>
+              <option value={0}>准时</option>
               <option value={5}>提前 5 分钟</option>
               <option value={10}>提前 10 分钟</option>
               <option value={15}>提前 15 分钟</option>
@@ -928,9 +928,6 @@ export function StudyPlanPage() {
             </select>
           </label>
         </div>
-        <p className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
-          注：修改提醒设置后请点击右上角「保存计划」生效。软件运行期间会按上述时间自动检查今日未学任务并弹出提醒卡片。
-        </p>
       </div>
 
       {/* Specific Date Planning (Today / Tomorrow / Day After / Custom) */}
@@ -966,71 +963,56 @@ export function StudyPlanPage() {
           </div>
         </div>
 
-        <div className="space-y-2">
+        <div className="space-y-1">
           {specificDateSummary.tasks.length === 0 ? (
-            <div className="dt-panel-alt p-3.5 text-xs" style={{ color: 'var(--text-secondary)' }}>
-              {specificDate}（{specificDateSummary.dayLabel}）暂无任何任务，在下方可直接添加该日专属任务。
+            <div className="py-4 text-center text-xs" style={{ color: 'var(--text-secondary)' }}>
+              {specificDate} 暂无任务
             </div>
           ) : (
-            specificDateSummary.tasks.map((task) => (
-              <div
-                key={`${task.source}-${task.id}`}
-                className="dt-panel-alt p-3 flex items-center justify-between gap-2 text-xs"
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {task.timeSlot && <span className="font-mono font-bold">{task.timeSlot}</span>}
-                    <span className="font-bold text-sm">{task.title}</span>
-                    <span
-                      className="px-1.5 py-0.5 text-[10px] font-semibold"
-                      style={{
-                        backgroundColor: 'var(--bg-surface)',
-                        color: 'var(--text-secondary)',
-                        border: '1px solid var(--border-color)',
-                        borderRadius: 'var(--radius-btn)',
-                      }}
+            <div className="dt-divider">
+              {specificDateSummary.tasks.map((task) => (
+                <div
+                  key={`${task.source}-${task.id}`}
+                  className="py-2.5 flex items-center justify-between gap-2 text-xs"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="font-semibold text-sm truncate">
+                      {task.timeSlot ? `${task.timeSlot} ` : ''}
+                      {task.title}
+                    </div>
+                    <div className="text-xs mt-0.5 truncate" style={{ color: 'var(--text-secondary)' }}>
+                      {task.deckId ? (deckNameMap.get(task.deckId) ?? '全部卡组') : '全部卡组'} · {task.targetCount} 题
+                    </div>
+                  </div>
+                  {task.source === 'date' && (
+                    <button
+                      type="button"
+                      disabled={dateTaskBusy}
+                      onClick={() => void handleRemoveSpecificDateTask(task.id)}
+                      className="p-1.5 cursor-pointer opacity-60 hover:opacity-100 shrink-0"
+                      style={{ color: 'var(--danger)' }}
+                      title="删除"
                     >
-                      {task.source === 'date' ? '专属规划' : '每周固定'}
-                    </span>
-                  </div>
-                  <div className="text-[11px] mt-0.5" style={{ color: 'var(--text-secondary)' }}>
-                    {task.deckId ? (deckNameMap.get(task.deckId) ?? '已删除卡组') : '全部卡组'} · {getModeLabel(task.mode)} · {task.targetCount} 题
-                  </div>
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                 </div>
-                {task.source === 'date' && (
-                  <button
-                    type="button"
-                    disabled={dateTaskBusy}
-                    onClick={() => void handleRemoveSpecificDateTask(task.id)}
-                    className="dt-btn-secondary p-1.5"
-                    style={{ color: 'var(--danger)' }}
-                    title="删除该日专属任务"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                )}
-              </div>
-            ))
+              ))}
+            </div>
           )}
         </div>
 
-        <div className="grid sm:grid-cols-2 lg:grid-cols-5 gap-2 text-xs">
+        <div className="grid sm:grid-cols-12 gap-2 text-xs">
           <input
             value={dateTaskTitle}
             onChange={(e) => setDateTaskTitle(e.target.value)}
             placeholder={`为 ${specificDate} 添加专属任务`}
-            className="dt-input sm:col-span-2 px-3 py-1.5"
-          />
-          <input
-            type="time"
-            value={dateTaskTime}
-            onChange={(e) => setDateTaskTime(e.target.value)}
-            className="dt-input px-2 py-1.5"
+            className="dt-input sm:col-span-5 px-3 py-1.5"
           />
           <select
             value={dateTaskDeckId}
             onChange={(e) => setDateTaskDeckId(e.target.value)}
-            className="dt-input px-2 py-1.5"
+            className="dt-input sm:col-span-4 px-2 py-1.5"
           >
             <option value="">全部卡组</option>
             {decks.map((d) => (
@@ -1039,28 +1021,36 @@ export function StudyPlanPage() {
               </option>
             ))}
           </select>
-          <div className="flex gap-1.5">
-            <select
-              value={dateTaskMode}
-              onChange={(e) => setDateTaskMode(e.target.value as StudyPlanMode)}
-              className="dt-input flex-1 min-w-0 px-1.5 py-1.5"
-            >
-              {PLAN_MODE_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
+          <div className="sm:col-span-3 flex items-center gap-1.5">
             <input
               type="number"
               min={1}
               max={200}
               value={dateTaskCount}
               onChange={(e) => setDateTaskCount(e.target.value)}
-              className="dt-input w-14 px-1.5 py-1.5"
+              className="dt-input flex-1 min-w-0 px-2 py-1.5"
               title="目标题数"
             />
+            <span style={{ color: 'var(--text-secondary)' }}>题</span>
           </div>
+          <input
+            type="time"
+            value={dateTaskTime}
+            onChange={(e) => setDateTaskTime(e.target.value)}
+            className="dt-input sm:col-span-3 px-2 py-1.5"
+            title="提醒时间（可选）"
+          />
+          <select
+            value={dateTaskMode}
+            onChange={(e) => setDateTaskMode(e.target.value as StudyPlanMode)}
+            className="dt-input sm:col-span-4 px-2 py-1.5"
+          >
+            {PLAN_MODE_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
         </div>
         <button
           type="button"
