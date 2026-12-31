@@ -62,18 +62,30 @@ public static class ItemEndpoints
                 var kw = keyword.Trim();
                 query = query.Where(i => i.Title.Contains(kw) || i.PayloadJson.Contains(kw));
             }
+
+            int total;
+            List<KnowledgeItem> items;
             if (!string.IsNullOrWhiteSpace(tag))
             {
                 var tg = tag.Trim();
-                query = query.Where(i => i.TagsJson.Contains(tg));
+                var allMatching = await query
+                    .OrderByDescending(i => i.UpdatedAt)
+                    .ToListAsync(ct);
+                var filtered = allMatching
+                    .Where(i => (ParseJson<List<string>>(i.TagsJson) ?? []).Any(t => string.Equals(t.Trim(), tg, StringComparison.OrdinalIgnoreCase)))
+                    .ToList();
+                total = filtered.Count;
+                items = filtered.Skip((page - 1) * pageSize).Take(pageSize).ToList();
             }
-
-            var total = await query.CountAsync(ct);
-            var items = await query
-                .OrderByDescending(i => i.UpdatedAt)
-                .Skip((page - 1) * pageSize)
-                .Take(pageSize)
-                .ToListAsync(ct);
+            else
+            {
+                total = await query.CountAsync(ct);
+                items = await query
+                    .OrderByDescending(i => i.UpdatedAt)
+                    .Skip((page - 1) * pageSize)
+                    .Take(pageSize)
+                    .ToListAsync(ct);
+            }
 
             var dtoList = items.Select(ToItemDto);
             return Results.Ok(new { total, page, pageSize, items = dtoList });
@@ -124,7 +136,7 @@ public static class ItemEndpoints
                 DeckId = deck.Id,
                 ModuleType = modType,
                 Title = req.Title.Trim(),
-                TagsJson = JsonSerializer.Serialize(req.Tags ?? []),
+                TagsJson = JsonSerializer.Serialize(req.Tags ?? [], ModuleJson.Options),
                 PayloadJson = normalizedPayload,
                 DifficultyHint = Math.Clamp(req.DifficultyHint, 1, 5),
                 SourceRef = req.SourceRef,
@@ -167,7 +179,7 @@ public static class ItemEndpoints
             if (item is null) return Results.NotFound(new { error = "知识点不存在。" });
 
             if (!string.IsNullOrWhiteSpace(req.Title)) item.Title = req.Title.Trim();
-            if (req.Tags is not null) item.TagsJson = JsonSerializer.Serialize(req.Tags);
+            if (req.Tags is not null) item.TagsJson = JsonSerializer.Serialize(req.Tags, ModuleJson.Options);
             if (req.DifficultyHint.HasValue) item.DifficultyHint = Math.Clamp(req.DifficultyHint.Value, 1, 5);
             if (req.SourceRef is not null) item.SourceRef = req.SourceRef;
 

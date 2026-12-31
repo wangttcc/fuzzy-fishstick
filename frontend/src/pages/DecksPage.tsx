@@ -20,6 +20,8 @@ import {
 import { api } from '../api/client'
 import type { DeckSummary, KnowledgeItemDto, LearningModuleMeta } from '../types'
 import { getModuleView } from '../modules/registry'
+import { useOptimizeJob } from '../context/OptimizeJobContext'
+import { saveStudyReturnTarget, setActiveStudySessionId } from '../utils/studyNav'
 
 type StateFilter = 'all' | 'new' | 'review' | 'weak'
 
@@ -37,9 +39,28 @@ const STATE_FILTERS: { id: StateFilter; label: string }[] = [
   { id: 'weak', label: '待巩固' },
 ]
 
+interface RubricPointDraft {
+  key: string
+  description: string
+  weight: string
+}
+
+interface EditState {
+  itemId: string
+  moduleType: string
+  title: string
+  tagsText: string
+  fields: Record<string, string>
+  rubricRows?: RubricPointDraft[]
+}
+
 interface DecksDraft {
   selectedDeckId: string
   keyword: string
+  appliedKeyword: string
+  stateFilter: StateFilter
+  expandedId: string | null
+  editState: EditState | null
   showNewDeck: boolean
   deckName: string
   deckDesc: string
@@ -52,6 +73,10 @@ function readDecksDraft(): DecksDraft {
   const fallback: DecksDraft = {
     selectedDeckId: '',
     keyword: '',
+    appliedKeyword: '',
+    stateFilter: 'all',
+    expandedId: null,
+    editState: null,
     showNewDeck: false,
     deckName: '',
     deckDesc: '',
@@ -61,9 +86,17 @@ function readDecksDraft(): DecksDraft {
     const raw = sessionStorage.getItem(DECKS_DRAFT_KEY)
     if (!raw) return fallback
     const parsed = JSON.parse(raw) as Partial<DecksDraft>
+    const stateFilter: StateFilter =
+      parsed.stateFilter === 'new' || parsed.stateFilter === 'review' || parsed.stateFilter === 'weak'
+        ? parsed.stateFilter
+        : 'all'
     return {
       selectedDeckId: typeof parsed.selectedDeckId === 'string' ? parsed.selectedDeckId : '',
       keyword: typeof parsed.keyword === 'string' ? parsed.keyword : '',
+      appliedKeyword: typeof parsed.appliedKeyword === 'string' ? parsed.appliedKeyword : '',
+      stateFilter,
+      expandedId: typeof parsed.expandedId === 'string' ? parsed.expandedId : null,
+      editState: parsed.editState && typeof parsed.editState.itemId === 'string' ? parsed.editState : null,
       showNewDeck: Boolean(parsed.showNewDeck),
       deckName: typeof parsed.deckName === 'string' ? parsed.deckName : '',
       deckDesc: typeof parsed.deckDesc === 'string' ? parsed.deckDesc : '',
@@ -74,37 +107,38 @@ function readDecksDraft(): DecksDraft {
   }
 }
 
-interface EditState {
-  itemId: string
-  moduleType: string
-  title: string
-  tagsText: string
-  fields: Record<string, string>
-}
-
 function buildEditState(item: KnowledgeItemDto): EditState {
   const p = item.payload ?? {}
   const fields: Record<string, string> = {}
+  let rubricRows: RubricPointDraft[] | undefined
   if (item.moduleType === 'vocab') {
     fields.word = p.word ?? item.title
     fields.phonetic = p.phonetic ?? ''
     fields.pos = p.pos ?? ''
     fields.meaningZh = p.meaningZh ?? ''
+    fields.mnemonic = p.mnemonic ?? ''
     fields.rootsAffixes = p.rootsAffixes ?? ''
     fields.examples = Array.isArray(p.examples) ? p.examples.join('\n') : ''
+    fields.synonyms = Array.isArray(p.synonyms) ? p.synonyms.join(', ') : ''
   } else if (item.moduleType === 'java_qa' || item.moduleType === 'csharp_qa') {
     fields.question = p.question ?? item.title
     fields.mnemonic = p.mnemonic ?? ''
     fields.answerSummary = p.answerSummary ?? ''
-    fields.rubricPoints = Array.isArray(p.rubricPoints)
-      ? p.rubricPoints.map((r: any) => `${r.key ?? ''}: ${r.description ?? ''}`).join('\n')
-      : ''
+    rubricRows = Array.isArray(p.rubricPoints)
+      ? p.rubricPoints.map((r: any) => ({
+          key: String(r.key ?? ''),
+          description: String(r.description ?? ''),
+          weight: String(r.weight ?? 1),
+        }))
+      : []
     fields.pitfalls = Array.isArray(p.pitfalls) ? p.pitfalls.join('\n') : ''
+    fields.followUps = Array.isArray(p.followUps) ? p.followUps.join('\n') : ''
     fields.codeSnippet = p.codeSnippet ?? ''
   } else if (item.moduleType === 'algorithm') {
     fields.name = p.name ?? item.title
     fields.difficulty = p.difficulty ?? ''
     fields.pattern = p.pattern ?? ''
+    fields.language = p.language ?? ''
     fields.timeComplexity = p.timeComplexity ?? ''
     fields.spaceComplexity = p.spaceComplexity ?? ''
     fields.coreIdea = p.coreIdea ?? ''
@@ -124,68 +158,76 @@ function buildEditState(item: KnowledgeItemDto): EditState {
     title: item.title,
     tagsText: (item.tags ?? []).join(', '),
     fields,
+    rubricRows,
   }
 }
 
 function buildUpdatedPayload(original: Record<string, any>, edit: EditState): Record<string, any> {
   const f = edit.fields
   const splitLines = (s: string) =>
-    s
+    (s ?? '')
       .split('\n')
+      .map((x) => x.trim())
+      .filter(Boolean)
+  const splitComma = (s: string) =>
+    (s ?? '')
+      .split(/[,，]/)
       .map((x) => x.trim())
       .filter(Boolean)
 
   if (edit.moduleType === 'vocab') {
     return {
       ...original,
-      word: f.word.trim(),
-      phonetic: f.phonetic.trim(),
-      pos: f.pos.trim(),
-      meaningZh: f.meaningZh.trim(),
-      rootsAffixes: f.rootsAffixes.trim(),
+      word: (f.word ?? '').trim(),
+      phonetic: (f.phonetic ?? '').trim(),
+      pos: (f.pos ?? '').trim(),
+      meaningZh: (f.meaningZh ?? '').trim(),
+      mnemonic: (f.mnemonic ?? '').trim(),
+      rootsAffixes: (f.rootsAffixes ?? '').trim(),
       examples: splitLines(f.examples),
+      synonyms: splitComma(f.synonyms),
     }
   }
   if (edit.moduleType === 'java_qa' || edit.moduleType === 'csharp_qa') {
-    const rubricPoints = splitLines(f.rubricPoints).map((line, i) => {
-      const idx = line.indexOf(':')
-      const cnIdx = line.indexOf('：')
-      const splitAt = idx >= 0 && (cnIdx < 0 || idx < cnIdx) ? idx : cnIdx
-      if (splitAt > 0) {
-        return { key: line.slice(0, splitAt).trim(), description: line.slice(splitAt + 1).trim(), weight: 1 }
-      }
-      return { key: `要点${i + 1}`, description: line, weight: 1 }
-    })
+    const rubricPoints = (edit.rubricRows ?? [])
+      .filter((r) => r.key.trim() || r.description.trim())
+      .map((r) => ({
+        key: r.key.trim(),
+        description: r.description.trim(),
+        weight: Number.isFinite(Number(r.weight)) && Number(r.weight) > 0 ? Number(r.weight) : 1,
+      }))
     return {
       ...original,
-      question: f.question.trim(),
+      question: (f.question ?? '').trim(),
       mnemonic: (f.mnemonic ?? '').trim(),
-      answerSummary: f.answerSummary.trim(),
+      answerSummary: (f.answerSummary ?? '').trim(),
       rubricPoints,
       pitfalls: splitLines(f.pitfalls),
-      codeSnippet: f.codeSnippet,
+      followUps: splitLines(f.followUps),
+      codeSnippet: f.codeSnippet ?? '',
     }
   }
   if (edit.moduleType === 'algorithm') {
     return {
       ...original,
-      name: f.name.trim(),
-      difficulty: f.difficulty.trim(),
-      pattern: f.pattern.trim(),
-      timeComplexity: f.timeComplexity.trim(),
-      spaceComplexity: f.spaceComplexity.trim(),
-      coreIdea: f.coreIdea.trim(),
+      name: (f.name ?? '').trim(),
+      difficulty: (f.difficulty ?? '').trim(),
+      pattern: (f.pattern ?? '').trim(),
+      language: (f.language ?? '').trim(),
+      timeComplexity: (f.timeComplexity ?? '').trim(),
+      spaceComplexity: (f.spaceComplexity ?? '').trim(),
+      coreIdea: (f.coreIdea ?? '').trim(),
       edgeCases: splitLines(f.edgeCases),
-      templateCode: f.templateCode,
+      templateCode: f.templateCode ?? '',
     }
   }
   return {
     ...original,
-    prompt: f.prompt.trim(),
+    prompt: (f.prompt ?? '').trim(),
     mnemonic: (f.mnemonic ?? '').trim(),
-    answer: f.answer.trim(),
+    answer: (f.answer ?? '').trim(),
     keyPoints: splitLines(f.keyPoints),
-    notes: f.notes.trim(),
+    notes: (f.notes ?? '').trim(),
   }
 }
 
@@ -196,33 +238,61 @@ export function DecksPage() {
     initialDraftRef.current = readDecksDraft()
   }
 
+  const {
+    optimizingItemIds,
+    batchJob,
+    startSingleOptimize,
+    startBatchOptimize,
+    cancelBatchOptimize,
+    subscribeOptimizedItem,
+  } = useOptimizeJob()
+
   const [decks, setDecks] = useState<DeckSummary[]>([])
   const [modules, setModules] = useState<LearningModuleMeta[]>([])
   const [selectedDeckId, setSelectedDeckId] = useState<string>(initialDraftRef.current.selectedDeckId)
   const [items, setItems] = useState<KnowledgeItemDto[]>([])
   const [keyword, setKeyword] = useState(initialDraftRef.current.keyword)
-  const [stateFilter, setStateFilter] = useState<StateFilter>('all')
-  const [expandedId, setExpandedId] = useState<string | null>(null)
-  const [editState, setEditState] = useState<EditState | null>(null)
+  const [appliedKeyword, setAppliedKeyword] = useState(initialDraftRef.current.appliedKeyword)
+  const [stateFilter, setStateFilter] = useState<StateFilter>(initialDraftRef.current.stateFilter)
+  const [expandedId, setExpandedId] = useState<string | null>(initialDraftRef.current.expandedId)
+  const [editState, setEditState] = useState<EditState | null>(initialDraftRef.current.editState)
   const [savingEdit, setSavingEdit] = useState(false)
-  const [optimizingId, setOptimizingId] = useState<string | null>(null)
-  const [batchOptimizing, setBatchOptimizing] = useState<{ done: number; total: number } | null>(null)
-  const batchCancelRef = useRef(false)
   const [busySession, setBusySession] = useState(false)
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
+  const prevSelectedDeckRef = useRef<string>(initialDraftRef.current.selectedDeckId)
 
   // New deck form
   const [showNewDeck, setShowNewDeck] = useState(initialDraftRef.current.showNewDeck)
   const [deckName, setDeckName] = useState(initialDraftRef.current.deckName)
   const [deckDesc, setDeckDesc] = useState(initialDraftRef.current.deckDesc)
   const [deckMod, setDeckMod] = useState(initialDraftRef.current.deckMod)
+  const [deckDailyLimit, setDeckDailyLimit] = useState('20')
+  const [deckRetention, setDeckRetention] = useState('0.90')
+
+  // Selected deck settings form
+  const [showDeckSettings, setShowDeckSettings] = useState(false)
+  const [editDeckName, setEditDeckName] = useState('')
+  const [editDeckDesc, setEditDeckDesc] = useState('')
+  const [editDeckDailyLimit, setEditDeckDailyLimit] = useState('20')
+  const [editDeckRetention, setEditDeckRetention] = useState('0.90')
+  const [savingDeckSettings, setSavingDeckSettings] = useState(false)
+
+  useEffect(() => {
+    return subscribeOptimizedItem((updated) => {
+      setItems((prev) => prev.map((it) => (it.id === updated.id ? updated : it)))
+    })
+  }, [subscribeOptimizedItem])
 
   useEffect(() => {
     try {
       const draft: DecksDraft = {
         selectedDeckId,
         keyword,
+        appliedKeyword,
+        stateFilter,
+        expandedId,
+        editState,
         showNewDeck,
         deckName,
         deckDesc,
@@ -232,7 +302,7 @@ export function DecksPage() {
     } catch {
       // ignore
     }
-  }, [selectedDeckId, keyword, showNewDeck, deckName, deckDesc, deckMod])
+  }, [selectedDeckId, keyword, appliedKeyword, stateFilter, expandedId, editState, showNewDeck, deckName, deckDesc, deckMod])
 
   async function refreshDecks(preferredDeckId?: string) {
     const [dk, md] = await Promise.all([api.getDecks(), api.getModules()])
@@ -245,7 +315,7 @@ export function DecksPage() {
     })
   }
 
-  async function refreshItems(deckId: string, kw = keyword) {
+  async function refreshItems(deckId: string, kw = appliedKeyword) {
     if (!deckId) {
       setItems([])
       return
@@ -259,13 +329,20 @@ export function DecksPage() {
   }, [])
 
   useEffect(() => {
-    setExpandedId(null)
-    setEditState(null)
+    const deckChanged = prevSelectedDeckRef.current !== selectedDeckId && prevSelectedDeckRef.current !== ''
+    prevSelectedDeckRef.current = selectedDeckId
+    if (deckChanged) {
+      setExpandedId(null)
+      setEditState(null)
+      setShowDeckSettings(false)
+      setKeyword('')
+      setAppliedKeyword('')
+    }
     if (!selectedDeckId) {
       setItems([])
       return
     }
-    refreshItems(selectedDeckId).catch((e) => setError(e.message))
+    refreshItems(selectedDeckId, deckChanged ? '' : appliedKeyword).catch((e) => setError(e.message))
   }, [selectedDeckId])
 
   const displayedItems = useMemo(() => {
@@ -280,22 +357,77 @@ export function DecksPage() {
 
   async function handleCreateDeck() {
     if (!deckName.trim()) return
+    const limit = Number(deckDailyLimit.trim())
+    const retention = Number(deckRetention.trim())
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
+      setError('每日新卡上限必须是 1~200 之间的整数')
+      return
+    }
+    if (!Number.isFinite(retention) || retention < 0.7 || retention > 0.99) {
+      setError('目标记忆留存率必须在 0.7~0.99 之间')
+      return
+    }
     try {
       setError('')
       const created = await api.createDeck({
         name: deckName.trim(),
         description: deckDesc.trim(),
         moduleType: deckMod,
-        dailyNewLimit: 20,
-        targetRetention: 0.9,
+        dailyNewLimit: limit,
+        targetRetention: retention,
       })
       setDeckName('')
       setDeckDesc('')
+      setDeckDailyLimit('20')
+      setDeckRetention('0.90')
       setShowNewDeck(false)
       await refreshDecks(created.id)
       setMessage('卡组已创建')
     } catch (e: any) {
       setError(e.message)
+    }
+  }
+
+  function handleOpenDeckSettings(deck: DeckSummary) {
+    if (showDeckSettings) {
+      setShowDeckSettings(false)
+      return
+    }
+    setEditDeckName(deck.name)
+    setEditDeckDesc(deck.description)
+    setEditDeckDailyLimit(String(deck.dailyNewLimit))
+    setEditDeckRetention(String(deck.targetRetention))
+    setShowDeckSettings(true)
+  }
+
+  async function handleSaveDeckSettings() {
+    if (!selectedDeck || savingDeckSettings) return
+    const limit = Number(editDeckDailyLimit.trim())
+    const retention = Number(editDeckRetention.trim())
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
+      setError('每日新卡上限必须是 1~200 之间的整数')
+      return
+    }
+    if (!Number.isFinite(retention) || retention < 0.7 || retention > 0.99) {
+      setError('目标记忆留存率必须在 0.7~0.99 之间')
+      return
+    }
+    try {
+      setSavingDeckSettings(true)
+      setError('')
+      await api.updateDeck(selectedDeck.id, {
+        name: editDeckName.trim() || selectedDeck.name,
+        description: editDeckDesc.trim(),
+        dailyNewLimit: limit,
+        targetRetention: retention,
+      })
+      setShowDeckSettings(false)
+      await refreshDecks(selectedDeck.id)
+      setMessage('卡组计划设置已保存')
+    } catch (e: any) {
+      setError(e?.message ?? '保存卡组设置失败')
+    } finally {
+      setSavingDeckSettings(false)
     }
   }
 
@@ -311,6 +443,7 @@ export function DecksPage() {
   }
 
   async function handleDeleteItem(id: string) {
+    if (!confirm('确定删除该知识点吗？此操作无法撤销。')) return
     try {
       setError('')
       await api.deleteItem(id)
@@ -329,7 +462,10 @@ export function DecksPage() {
       setBusySession(true)
       setError('')
       const res = await api.createSession({ mode: 'Daily', deckId: selectedDeckId })
-      navigate(`/study/${res.id}`)
+      const returnState = { returnTo: '/decks', returnLabel: '返回知识题库' }
+      saveStudyReturnTarget(res.id, returnState)
+      setActiveStudySessionId(res.id)
+      navigate(`/study/${res.id}`, { state: returnState })
     } catch (e: any) {
       setError(e.message ?? '创建抽查会话失败')
     } finally {
@@ -338,67 +474,24 @@ export function DecksPage() {
   }
 
   async function handleOptimizeItem(item: KnowledgeItemDto) {
-    if (optimizingId || batchOptimizing) return
+    if (optimizingItemIds[item.id] || batchJob?.status === 'running') return
     try {
-      setOptimizingId(item.id)
       setError('')
       setMessage('')
-      const updated = await api.optimizeItemMemory(item.id)
-      setItems((prev) => prev.map((it) => (it.id === item.id ? updated : it)))
+      await startSingleOptimize(item)
       setMessage(`已将「${item.title}」优化为易背诵结构`)
     } catch (e: any) {
       setError(e?.message ?? 'AI 优化失败')
-    } finally {
-      setOptimizingId(null)
     }
   }
 
   async function handleBatchOptimizeDeck() {
-    if (batchOptimizing || optimizingId || items.length === 0) return
+    if (batchJob?.status === 'running' || !selectedDeck || items.length === 0) return
     const ok = confirm(`确定要调用 DeepSeek 将当前卡组的 ${items.length} 张卡片全部优化为易背版（含记忆口诀与分层要点）吗？预计需要数十秒。`)
     if (!ok) return
-
-    const targets = [...items]
-    batchCancelRef.current = false
     setError('')
     setMessage('')
-    setBatchOptimizing({ done: 0, total: targets.length })
-
-    let cursor = 0
-    let succeeded = 0
-    let failed = 0
-    let firstError = ''
-
-    const worker = async () => {
-      while (!batchCancelRef.current) {
-        const idx = cursor++
-        if (idx >= targets.length) break
-        const target = targets[idx]
-        try {
-          const updated = await api.optimizeItemMemory(target.id)
-          succeeded++
-          setItems((prev) => prev.map((it) => (it.id === target.id ? updated : it)))
-        } catch (e: any) {
-          failed++
-          if (!firstError) firstError = e?.message ?? '未知错误'
-        } finally {
-          setBatchOptimizing((prev) => (prev ? { ...prev, done: prev.done + 1 } : null))
-        }
-      }
-    }
-
-    await Promise.all([worker(), worker()])
-    const cancelled = batchCancelRef.current
-    setBatchOptimizing(null)
-
-    if (cancelled) {
-      setMessage(`已取消批量优化：已完成 ${succeeded} 条${failed > 0 ? `，失败 ${failed} 条` : ''}`)
-    } else if (failed > 0) {
-      setMessage(`批量优化完成：成功 ${succeeded} 条，失败 ${failed} 条`)
-      if (firstError) setError(`部分卡片优化失败：${firstError}`)
-    } else {
-      setMessage(`批量优化完成：已成功优化全部 ${succeeded} 张卡片`)
-    }
+    await startBatchOptimize(selectedDeck.id, selectedDeck.name, items)
   }
 
   async function handleSaveEdit(original: KnowledgeItemDto) {
@@ -523,6 +616,31 @@ export function DecksPage() {
               className="dt-input px-3 py-2 text-sm"
             />
           </div>
+          <div className="grid sm:grid-cols-2 gap-3 text-xs">
+            <label className="space-y-1">
+              <span style={{ color: 'var(--text-secondary)' }}>每日新卡上限 (1~200)</span>
+              <input
+                type="number"
+                min={1}
+                max={200}
+                value={deckDailyLimit}
+                onChange={(e) => setDeckDailyLimit(e.target.value)}
+                className="dt-input w-full px-3 py-1.5"
+              />
+            </label>
+            <label className="space-y-1">
+              <span style={{ color: 'var(--text-secondary)' }}>目标记忆留存率 (0.7~0.99)</span>
+              <input
+                type="number"
+                step={0.01}
+                min={0.7}
+                max={0.99}
+                value={deckRetention}
+                onChange={(e) => setDeckRetention(e.target.value)}
+                className="dt-input w-full px-3 py-1.5"
+              />
+            </label>
+          </div>
           <button type="button" onClick={handleCreateDeck} className="dt-btn-primary px-4 py-2 text-sm">
             保存卡组
           </button>
@@ -566,7 +684,7 @@ export function DecksPage() {
           })}
         </div>
 
-        <div className="lg:col-span-3 space-y-3">
+        <div className="lg:col-span-3 min-w-0 space-y-3">
           {/* Deck quick action bar */}
           {selectedDeck && (
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -592,22 +710,20 @@ export function DecksPage() {
                 })}
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                {batchOptimizing ? (
+                {batchJob?.status === 'running' ? (
                   <button
                     type="button"
-                    onClick={() => {
-                      batchCancelRef.current = true
-                    }}
+                    onClick={cancelBatchOptimize}
                     className="dt-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold"
                     style={{ borderColor: 'var(--accent)', color: 'var(--accent)' }}
                   >
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    优化中 {batchOptimizing.done}/{batchOptimizing.total}（取消）
+                    {batchJob.deckName} 优化中 {batchJob.done}/{batchJob.total}（取消）
                   </button>
                 ) : (
                   <button
                     type="button"
-                    disabled={Boolean(optimizingId) || items.length === 0}
+                    disabled={items.length === 0}
                     onClick={() => void handleBatchOptimizeDeck()}
                     className="dt-btn-secondary inline-flex items-center gap-1 px-3 py-1.5 text-xs"
                   >
@@ -617,8 +733,20 @@ export function DecksPage() {
                 )}
                 <button
                   type="button"
+                  onClick={() => handleOpenDeckSettings(selectedDeck)}
+                  className="dt-btn-secondary inline-flex items-center gap-1 px-3 py-1.5 text-xs"
+                >
+                  <Settings className="w-3.5 h-3.5" />
+                  卡组计划设置
+                </button>
+                <button
+                  type="button"
                   disabled={selectedDeck.totalCount === 0}
-                  onClick={() => navigate(`/review?deckId=${encodeURIComponent(selectedDeck.id)}`)}
+                  onClick={() =>
+                    navigate(`/review?deckId=${encodeURIComponent(selectedDeck.id)}`, {
+                      state: { returnTo: '/decks', returnLabel: '返回知识题库' },
+                    })
+                  }
                   className="dt-btn-secondary inline-flex items-center gap-1 px-3 py-1.5 text-xs"
                 >
                   <BookOpen className="w-3.5 h-3.5" />
@@ -637,17 +765,139 @@ export function DecksPage() {
             </div>
           )}
 
-          <div className="relative">
-            <Search className="w-4 h-4 absolute left-3 top-2.5" style={{ color: 'var(--text-secondary)' }} />
-            <input
-              value={keyword}
-              onChange={(e) => setKeyword(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') refreshItems(selectedDeckId, keyword)
+          {selectedDeck && (
+            <div className="text-[11px] flex flex-wrap items-center gap-2 px-1" style={{ color: 'var(--text-secondary)' }}>
+              <span>
+                当前卡组配额：<b style={{ color: 'var(--text-primary)' }}>新卡上限 {selectedDeck.dailyNewLimit}/日</b> · 留存率{' '}
+                <b style={{ color: 'var(--text-primary)' }}>{selectedDeck.targetRetention.toFixed(2)}</b>
+              </span>
+            </div>
+          )}
+
+          {selectedDeck && showDeckSettings && (
+            <div className="dt-panel p-4 space-y-3 text-xs">
+              <div className="font-bold text-sm dt-heading flex items-center justify-between">
+                <span>卡组计划设置 · {selectedDeck.name}</span>
+                <button
+                  type="button"
+                  onClick={() => setShowDeckSettings(false)}
+                  className="cursor-pointer opacity-75 hover:opacity-100"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="grid sm:grid-cols-2 gap-3">
+                <label className="space-y-1">
+                  <span style={{ color: 'var(--text-secondary)' }}>卡组名称</span>
+                  <input
+                    type="text"
+                    value={editDeckName}
+                    onChange={(e) => setEditDeckName(e.target.value)}
+                    className="dt-input w-full px-3 py-1.5"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span style={{ color: 'var(--text-secondary)' }}>描述</span>
+                  <input
+                    type="text"
+                    value={editDeckDesc}
+                    onChange={(e) => setEditDeckDesc(e.target.value)}
+                    className="dt-input w-full px-3 py-1.5"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span style={{ color: 'var(--text-secondary)' }}>每日新卡上限 (1~200)</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={200}
+                    value={editDeckDailyLimit}
+                    onChange={(e) => setEditDeckDailyLimit(e.target.value)}
+                    className="dt-input w-full px-3 py-1.5"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span style={{ color: 'var(--text-secondary)' }}>FSRS 目标记忆留存率 (0.7~0.99)</span>
+                  <input
+                    type="number"
+                    step={0.01}
+                    min={0.7}
+                    max={0.99}
+                    value={editDeckRetention}
+                    onChange={(e) => setEditDeckRetention(e.target.value)}
+                    className="dt-input w-full px-3 py-1.5"
+                  />
+                </label>
+              </div>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowDeckSettings(false)}
+                  className="dt-btn-secondary px-3 py-1.5 text-xs"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  disabled={savingDeckSettings}
+                  onClick={() => void handleSaveDeckSettings()}
+                  className="dt-btn-primary px-3 py-1.5 text-xs"
+                >
+                  {savingDeckSettings ? '保存中...' : '保存卡组设置'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {batchJob && batchJob.status !== 'running' && batchJob.message && (
+            <div className="dt-panel p-2.5 text-xs font-semibold" style={{ backgroundColor: 'var(--success-soft)', color: 'var(--success)' }}>
+              {batchJob.message}
+              {batchJob.error ? `（${batchJob.error}）` : ''}
+            </div>
+          )}
+
+          <div className="relative flex items-center gap-2">
+            <div className="relative flex-1 min-w-0">
+              <Search className="w-4 h-4 absolute left-3 top-2.5" style={{ color: 'var(--text-secondary)' }} />
+              <input
+                value={keyword}
+                onChange={(e) => setKeyword(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing) return
+                  if (e.key === 'Enter') {
+                    setAppliedKeyword(keyword)
+                    void refreshItems(selectedDeckId, keyword)
+                  }
+                }}
+                placeholder="搜索标题或正文，按回车筛选..."
+                className="dt-input w-full pl-9 pr-8 py-2 text-sm"
+              />
+              {keyword && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setKeyword('')
+                    setAppliedKeyword('')
+                    void refreshItems(selectedDeckId, '')
+                  }}
+                  className="p-1 absolute right-2 top-2 cursor-pointer"
+                  style={{ color: 'var(--text-secondary)' }}
+                  aria-label="清除搜索"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setAppliedKeyword(keyword)
+                void refreshItems(selectedDeckId, keyword)
               }}
-              placeholder="搜索标题或内容，按回车筛选..."
-              className="dt-input w-full pl-9 pr-3 py-2 text-sm"
-            />
+              className="dt-btn-secondary px-3 py-2 text-xs shrink-0"
+            >
+              搜索
+            </button>
           </div>
 
           <div className="dt-panel dt-divider overflow-hidden">
@@ -776,18 +1026,90 @@ export function DecksPage() {
                                   placeholder="参考答案（支持 Markdown 分点与 **加粗重点**）"
                                   className="dt-input w-full px-3 py-1.5 text-xs"
                                 />
-                                <textarea
-                                  value={editState.fields.rubricPoints}
-                                  onChange={(e) => setEditField('rubricPoints', e.target.value)}
-                                  rows={3}
-                                  placeholder="得分要点（每行一项，格式：关键词: 描述）"
-                                  className="dt-input w-full px-3 py-1.5 text-xs"
-                                />
+                                <div className="space-y-1.5">
+                                  <div className="flex items-center justify-between">
+                                    <span className="text-[11px] font-bold" style={{ color: 'var(--text-secondary)' }}>
+                                      得分要点（结构化编辑，保留权重与冒号）
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setEditState({
+                                          ...editState,
+                                          rubricRows: [
+                                            ...(editState.rubricRows ?? []),
+                                            { key: '', description: '', weight: '1' },
+                                          ],
+                                        })
+                                      }
+                                      className="text-[11px] font-bold cursor-pointer"
+                                      style={{ color: 'var(--accent)' }}
+                                    >
+                                      + 添加要点
+                                    </button>
+                                  </div>
+                                  {(editState.rubricRows ?? []).map((row, ri) => (
+                                    <div key={ri} className="grid grid-cols-12 gap-1.5 items-center">
+                                      <input
+                                        value={row.key}
+                                        onChange={(e) => {
+                                          const rows = [...(editState.rubricRows ?? [])]
+                                          rows[ri] = { ...rows[ri], key: e.target.value }
+                                          setEditState({ ...editState, rubricRows: rows })
+                                        }}
+                                        placeholder="要点词"
+                                        className="dt-input col-span-3 px-2 py-1 text-xs"
+                                      />
+                                      <input
+                                        value={row.description}
+                                        onChange={(e) => {
+                                          const rows = [...(editState.rubricRows ?? [])]
+                                          rows[ri] = { ...rows[ri], description: e.target.value }
+                                          setEditState({ ...editState, rubricRows: rows })
+                                        }}
+                                        placeholder="描述"
+                                        className="dt-input col-span-6 px-2 py-1 text-xs"
+                                      />
+                                      <input
+                                        type="number"
+                                        min="0.1"
+                                        step="0.5"
+                                        value={row.weight}
+                                        onChange={(e) => {
+                                          const rows = [...(editState.rubricRows ?? [])]
+                                          rows[ri] = { ...rows[ri], weight: e.target.value }
+                                          setEditState({ ...editState, rubricRows: rows })
+                                        }}
+                                        placeholder="权重"
+                                        className="dt-input col-span-2 px-2 py-1 text-xs font-mono"
+                                      />
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          const rows = (editState.rubricRows ?? []).filter((_, idx) => idx !== ri)
+                                          setEditState({ ...editState, rubricRows: rows })
+                                        }}
+                                        className="col-span-1 p-1 cursor-pointer text-center"
+                                        style={{ color: 'var(--danger)' }}
+                                        aria-label="删除要点"
+                                      >
+                                        <X className="w-3.5 h-3.5 inline" />
+                                      </button>
+                                    </div>
+                                  ))}
+                                </div>
                                 <textarea
                                   value={editState.fields.pitfalls}
                                   onChange={(e) => setEditField('pitfalls', e.target.value)}
                                   rows={2}
                                   placeholder="易错点（每行一项）"
+                                  className="dt-input w-full px-3 py-1.5 text-xs"
+                                />
+                                <textarea
+                                  value={editState.fields.followUps ?? ''}
+                                  onChange={(e) => setEditField('followUps', e.target.value)}
+                                  rows={2}
+                                  placeholder="常见追问（每行一项）"
                                   className="dt-input w-full px-3 py-1.5 text-xs"
                                 />
                                 <textarea
@@ -814,6 +1136,18 @@ export function DecksPage() {
                                   className="dt-input px-3 py-1.5 text-xs"
                                 />
                                 <input
+                                  value={editState.fields.pattern ?? ''}
+                                  onChange={(e) => setEditField('pattern', e.target.value)}
+                                  placeholder="算法套路 / 题型（如 双指针/二分）"
+                                  className="dt-input px-3 py-1.5 text-xs"
+                                />
+                                <input
+                                  value={editState.fields.language ?? ''}
+                                  onChange={(e) => setEditField('language', e.target.value)}
+                                  placeholder="语言（如 Java / C# / Python）"
+                                  className="dt-input px-3 py-1.5 text-xs"
+                                />
+                                <input
                                   value={editState.fields.timeComplexity}
                                   onChange={(e) => setEditField('timeComplexity', e.target.value)}
                                   placeholder="时间复杂度"
@@ -830,6 +1164,13 @@ export function DecksPage() {
                                   onChange={(e) => setEditField('coreIdea', e.target.value)}
                                   rows={3}
                                   placeholder="核心思路"
+                                  className="dt-input sm:col-span-2 px-3 py-1.5 text-xs"
+                                />
+                                <textarea
+                                  value={editState.fields.edgeCases ?? ''}
+                                  onChange={(e) => setEditField('edgeCases', e.target.value)}
+                                  rows={2}
+                                  placeholder="边界条件（每行一项）"
                                   className="dt-input sm:col-span-2 px-3 py-1.5 text-xs"
                                 />
                                 <textarea
@@ -871,6 +1212,13 @@ export function DecksPage() {
                                     onChange={(e) => setEditField('keyPoints', e.target.value)}
                                     rows={2}
                                     placeholder="关键要点（每行一项）"
+                                    className="dt-input w-full px-3 py-1.5 text-xs"
+                                  />
+                                  <textarea
+                                    value={editState.fields.notes ?? ''}
+                                    onChange={(e) => setEditField('notes', e.target.value)}
+                                    rows={2}
+                                    placeholder="补充备注（可选）"
                                     className="dt-input w-full px-3 py-1.5 text-xs"
                                   />
                                 </div>
@@ -924,16 +1272,16 @@ export function DecksPage() {
                               <div className="flex items-center gap-2">
                                 <button
                                   type="button"
-                                  disabled={Boolean(optimizingId) || Boolean(batchOptimizing)}
+                                  disabled={Boolean(optimizingItemIds[it.id]) || batchJob?.status === 'running'}
                                   onClick={() => void handleOptimizeItem(it)}
                                   className="dt-btn-secondary inline-flex items-center gap-1 px-2.5 py-1 text-xs disabled:opacity-50"
                                 >
-                                  {optimizingId === it.id ? (
+                                  {optimizingItemIds[it.id] ? (
                                     <Loader2 className="w-3 h-3 animate-spin" style={{ color: 'var(--accent)' }} />
                                   ) : (
                                     <Sparkles className="w-3 h-3" style={{ color: 'var(--accent)' }} />
                                   )}
-                                  {optimizingId === it.id ? '优化中...' : 'AI 优化易背版'}
+                                  {optimizingItemIds[it.id] ? '优化中...' : 'AI 优化易背版'}
                                 </button>
                                 <button
                                   type="button"

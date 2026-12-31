@@ -2,22 +2,67 @@ import { useEffect, useMemo, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { AlertTriangle, Play, CheckCircle2, BookOpen, ChevronDown, ChevronUp } from 'lucide-react'
 import { api } from '../api/client'
+import { getRuntimeScopeKey } from '../api/runtimeConfig'
 import type { MistakeItem } from '../types'
 import { getModuleView } from '../modules/registry'
+import { saveStudyReturnTarget, setActiveStudySessionId } from '../utils/studyNav'
+
+interface MistakesState {
+  activeTag: string
+  expandedId: string | null
+}
+
+function getMistakesStorageKey(): string {
+  return `dteacher_mistakes_state:${getRuntimeScopeKey()}`
+}
+
+function readMistakesState(): MistakesState {
+  try {
+    const raw = sessionStorage.getItem(getMistakesStorageKey())
+    if (!raw) return { activeTag: '', expandedId: null }
+    const parsed = JSON.parse(raw) as Partial<MistakesState>
+    return {
+      activeTag: typeof parsed.activeTag === 'string' ? parsed.activeTag : '',
+      expandedId: typeof parsed.expandedId === 'string' ? parsed.expandedId : null,
+    }
+  } catch {
+    return { activeTag: '', expandedId: null }
+  }
+}
 
 export function MistakesPage() {
   const navigate = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
-  const activeTag = searchParams.get('tag')?.trim() ?? ''
+  const urlTag = searchParams.get('tag')?.trim() ?? ''
+  const [persistedInit] = useState<MistakesState>(() => readMistakesState())
+  const activeTag = urlTag || persistedInit.activeTag
 
   const [items, setItems] = useState<MistakeItem[]>([])
-  const [expandedId, setExpandedId] = useState<string | null>(null)
+  const [expandedId, setExpandedId] = useState<string | null>(persistedInit.expandedId)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
   useEffect(() => {
     api.getMistakes().then(setItems).catch((e) => setError(e.message))
   }, [])
+
+  // Sync persisted tag into URL when returning via bare sidebar link
+  useEffect(() => {
+    if (!urlTag && persistedInit.activeTag) {
+      setSearchParams({ tag: persistedInit.activeTag }, { replace: true })
+    }
+  }, [])
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(
+        getMistakesStorageKey(),
+        JSON.stringify({ activeTag, expandedId })
+      )
+    } catch {
+      // ignore
+    }
+  }, [activeTag, expandedId])
 
   const tagCounts = useMemo(() => {
     const map = new Map<string, { tag: string; count: number }>()
@@ -48,9 +93,14 @@ export function MistakesPage() {
   function selectTag(tag: string) {
     setExpandedId(null)
     if (!tag) {
-      setSearchParams({})
+      try {
+        sessionStorage.setItem(getMistakesStorageKey(), JSON.stringify({ activeTag: '', expandedId: null }))
+      } catch {
+        // ignore
+      }
+      setSearchParams({}, { replace: true })
     } else {
-      setSearchParams({ tag })
+      setSearchParams({ tag }, { replace: true })
     }
   }
 
@@ -66,7 +116,11 @@ export function MistakesPage() {
         mistakesOnly: true,
         updateFsrs: true,
       })
-      navigate(`/study/${res.id}`)
+      const returnTo = activeTag ? `/mistakes?tag=${encodeURIComponent(activeTag)}` : '/mistakes'
+      const returnState = { returnTo, returnLabel: '返回错题本' }
+      saveStudyReturnTarget(res.id, returnState)
+      setActiveStudySessionId(res.id)
+      navigate(`/study/${res.id}`, { state: returnState })
     } catch (e: any) {
       setError(e.message ?? '创建强化复习会话失败')
     } finally {
@@ -86,7 +140,14 @@ export function MistakesPage() {
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => navigate(reviewHref)}
+              onClick={() =>
+                navigate(reviewHref, {
+                  state: {
+                    returnTo: activeTag ? `/mistakes?tag=${encodeURIComponent(activeTag)}` : '/mistakes',
+                    returnLabel: '返回错题本',
+                  },
+                })
+              }
               className="dt-btn-secondary inline-flex items-center gap-1.5 px-3.5 py-2 text-xs md:text-sm"
             >
               <BookOpen className="w-4 h-4" />
@@ -136,7 +197,7 @@ export function MistakesPage() {
                 className="px-3 py-1 text-xs font-bold cursor-pointer transition"
                 style={{
                   backgroundColor: isSelected ? 'var(--danger)' : 'var(--danger-soft)',
-                  color: isSelected ? '#FFFFFF' : 'var(--danger)',
+                  color: isSelected ? 'var(--danger-text)' : 'var(--danger)',
                   border: '1.5px solid var(--border-color)',
                   borderRadius: 'var(--radius-btn)',
                 }}
@@ -185,16 +246,17 @@ export function MistakesPage() {
                     type="button"
                     onClick={() => setExpandedId(isOpen ? null : m.itemId)}
                     className="min-w-0 flex-1 flex items-center gap-2.5 text-left cursor-pointer"
+                    aria-expanded={isOpen}
                   >
-                    <span className="font-semibold text-sm truncate">{m.title}</span>
-                    <span className="text-xs shrink-0 hidden sm:inline" style={{ color: 'var(--text-secondary)' }}>
+                    <span className="font-semibold text-sm truncate min-w-0 flex-1">{m.title}</span>
+                    <span className="text-xs shrink-0 hidden md:inline max-w-[140px] truncate" style={{ color: 'var(--text-secondary)' }}>
                       {m.deckName}
                     </span>
                   </button>
 
                   <div className="flex items-center gap-2 shrink-0">
                     <span
-                      className="px-2 py-0.5 text-[11px] font-bold tabular-nums"
+                      className="px-2 py-0.5 text-[11px] font-bold tabular-nums shrink-0"
                       style={{
                         backgroundColor: m.consecutiveCorrect > 0 ? 'var(--success-soft)' : 'var(--bg-surface-alt)',
                         color: m.consecutiveCorrect > 0 ? 'var(--success)' : 'var(--text-secondary)',
@@ -209,7 +271,7 @@ export function MistakesPage() {
                       type="button"
                       disabled={busy}
                       onClick={() => startMistakeCram([m.itemId])}
-                      className="dt-btn-secondary inline-flex items-center gap-1 px-2.5 py-1 text-xs disabled:opacity-50"
+                      className="dt-btn-secondary inline-flex items-center gap-1 px-2.5 py-1 text-xs disabled:opacity-50 shrink-0"
                     >
                       <Play className="w-3 h-3" />
                       抽查
@@ -217,8 +279,10 @@ export function MistakesPage() {
                     <button
                       type="button"
                       onClick={() => setExpandedId(isOpen ? null : m.itemId)}
-                      className="p-1 cursor-pointer"
+                      className="p-1 cursor-pointer shrink-0"
                       style={{ color: 'var(--text-secondary)' }}
+                      aria-label={isOpen ? '收起错题详情' : '展开错题详情'}
+                      aria-expanded={isOpen}
                     >
                       {isOpen ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
                     </button>

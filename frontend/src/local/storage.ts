@@ -206,16 +206,24 @@ export async function deleteDeckCascade(deckId: string): Promise<void> {
     return
   }
 
-  await txPromise(db, 'decks', 'readwrite', (s) => s.delete(deckId))
-  for (const item of items) {
-    await txPromise(db, 'items', 'readwrite', (s) => s.delete(item.id))
-  }
   const logs = await listReviewLogs()
-  for (const log of logs) {
-    if (itemIds.has(log.itemId)) {
-      await txPromise(db, 'reviewLogs', 'readwrite', (s) => s.delete(log.id))
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(['decks', 'items', 'reviewLogs'], 'readwrite')
+    tx.objectStore('decks').delete(deckId)
+    const itemStore = tx.objectStore('items')
+    for (const item of items) {
+      itemStore.delete(item.id)
     }
-  }
+    const logStore = tx.objectStore('reviewLogs')
+    for (const log of logs) {
+      if (itemIds.has(log.itemId)) {
+        logStore.delete(log.id)
+      }
+    }
+    tx.oncomplete = () => resolve()
+    tx.onerror = () => reject(tx.error ?? new Error('级联删除失败'))
+    tx.onabort = () => reject(tx.error ?? new Error('级联删除已中止'))
+  })
 }
 
 export async function listItems(): Promise<KnowledgeItemDto[]> {
@@ -321,4 +329,14 @@ export async function savePreferences(patch: Partial<LocalPreferences>): Promise
   const next: LocalPreferences = { ...cur, ...patch }
   await setKv('preferences', next)
   return next
+}
+
+export async function getStudyPlanRaw(): Promise<unknown> {
+  await ensureInitialized()
+  return getKv<unknown>('study_plan')
+}
+
+export async function saveStudyPlanRaw(plan: unknown): Promise<void> {
+  await ensureInitialized()
+  await setKv('study_plan', plan)
 }

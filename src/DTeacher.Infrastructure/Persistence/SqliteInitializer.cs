@@ -1,3 +1,5 @@
+using System.Text.Json;
+using DTeacher.Core.Modules;
 using DTeacher.Infrastructure.Seeds;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -27,5 +29,58 @@ public static class SqliteInitializer
         await db.Database.MigrateAsync(ct);
         await db.Database.ExecuteSqlRawAsync("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;", ct);
         await SeedData.EnsureSeededAsync(db, ct);
+        await UnescapeExistingKnowledgeItemsAsync(db, ct);
+    }
+
+    private static async Task UnescapeExistingKnowledgeItemsAsync(DTeacherDbContext db, CancellationToken ct)
+    {
+        var items = await db.KnowledgeItems
+            .Where(i => i.PayloadJson.Contains("\\u") || i.TagsJson.Contains("\\u"))
+            .ToListAsync(ct);
+
+        if (items.Count == 0) return;
+
+        var changed = false;
+        foreach (var item in items)
+        {
+            if (item.PayloadJson.Contains("\\u", StringComparison.Ordinal))
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(item.PayloadJson);
+                    var rewritten = JsonSerializer.Serialize(doc.RootElement, ModuleJson.Options);
+                    if (!string.Equals(rewritten, item.PayloadJson, StringComparison.Ordinal))
+                    {
+                        item.PayloadJson = rewritten;
+                        changed = true;
+                    }
+                }
+                catch
+                {
+                    // skip malformed historical json safely
+                }
+            }
+
+            if (item.TagsJson.Contains("\\u", StringComparison.Ordinal))
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(item.TagsJson);
+                    var rewritten = JsonSerializer.Serialize(doc.RootElement, ModuleJson.Options);
+                    if (!string.Equals(rewritten, item.TagsJson, StringComparison.Ordinal))
+                    {
+                        item.TagsJson = rewritten;
+                        changed = true;
+                    }
+                }
+                catch
+                {
+                    // skip malformed historical json safely
+                }
+            }
+        }
+
+        if (changed)
+            await db.SaveChangesAsync(ct);
     }
 }

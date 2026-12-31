@@ -17,6 +17,48 @@ export interface RuntimeConfig {
 
 const RUNTIME_CONFIG_KEY = 'dteacher_runtime_config'
 
+const TRANSIENT_EXACT_KEYS = [
+  'dteacher_settings_draft',
+  'dteacher_last_session_id',
+  'dteacher_decks_draft',
+  'dteacher_import_draft',
+]
+
+const TRANSIENT_PREFIXES = [
+  'dteacher_study_draft:',
+  'dteacher_study_return:',
+  'dteacher_review_state:',
+  'dteacher_mistakes_state:',
+  'dteacher_agent_chat:',
+]
+
+export function getRuntimeScopeKey(cfg?: RuntimeConfig): string {
+  const c = cfg ?? getRuntimeConfig()
+  return `${c.mode}::${c.serverUrl || 'same-origin'}`
+}
+
+export function clearTransientSessionStorage(): void {
+  try {
+    for (const k of TRANSIENT_EXACT_KEYS) {
+      sessionStorage.removeItem(k)
+    }
+    const toRemove: string[] = []
+    for (let i = 0; i < sessionStorage.length; i++) {
+      const k = sessionStorage.key(i)
+      if (!k) continue
+      if (TRANSIENT_PREFIXES.some((p) => k.startsWith(p))) {
+        toRemove.push(k)
+      }
+    }
+    for (const k of toRemove) {
+      sessionStorage.removeItem(k)
+    }
+    window.dispatchEvent(new Event('dteacher-active-session-changed'))
+  } catch {
+    // ignore storage errors
+  }
+}
+
 const DEFAULT_AI_CONFIG: StandaloneAiConfig = {
   deepseekApiKey: '',
   deepseekBaseUrl: 'https://api.deepseek.com',
@@ -80,11 +122,17 @@ export function getRuntimeConfig(): RuntimeConfig {
 }
 
 function persistConfig(next: RuntimeConfig): RuntimeConfig {
+  const prev = cachedConfig
+  const scopeChanged =
+    prev !== null && (prev.mode !== next.mode || prev.serverUrl !== next.serverUrl)
   cachedConfig = next
   try {
     localStorage.setItem(RUNTIME_CONFIG_KEY, JSON.stringify(next))
   } catch {
     // ignore storage errors
+  }
+  if (scopeChanged) {
+    clearTransientSessionStorage()
   }
   listeners.forEach((fn) => {
     try {

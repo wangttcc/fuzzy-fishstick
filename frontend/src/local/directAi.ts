@@ -151,6 +151,7 @@ export async function completeJson(
     useReasoner?: boolean
     timeoutMs?: number
     scene?: string
+    signal?: AbortSignal
   }
 ): Promise<{
   success: boolean
@@ -167,26 +168,44 @@ export async function completeJson(
   const scene = opts?.scene ?? 'AI 调用'
   const endpoint = normalizeEndpoint(cfg.baseUrl)
   const controller = new AbortController()
+  const externalSignal = opts?.signal
+  const onExternalAbort = () => controller.abort()
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      return { success: false, usedProvider: 'deepseek', usedModel: cfg.model, errorMessage: '请求已取消' }
+    }
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true })
+  }
   const timeout = window.setTimeout(() => controller.abort(), opts?.timeoutMs ?? 45_000)
 
-  try {
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${cfg.apiKey}`,
-      },
-      body: JSON.stringify({
-        model: cfg.model,
-        messages,
-        temperature: 0.2,
-        response_format: { type: 'json_object' },
-      }),
-      signal: controller.signal,
-    })
+  const isReasoner = cfg.model.toLowerCase().includes('reasoner')
+  const reqBody: Record<string, any> = {
+    model: cfg.model,
+    messages,
+    response_format: { type: 'json_object' },
+  }
+  if (!isReasoner) {
+    reqBody.temperature = 0.2
+  }
 
-    if (!res.ok) {
-      const msg = `模型请求失败 (${res.status})`
+  try {
+    let res: Response | null = null
+    for (let attempt = 0; attempt < 2; attempt++) {
+      res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${cfg.apiKey}`,
+        },
+        body: JSON.stringify(reqBody),
+        signal: controller.signal,
+      })
+      if (res.ok || (res.status !== 429 && res.status < 500) || attempt === 1) break
+      await new Promise((r) => window.setTimeout(r, 700))
+    }
+
+    if (!res || !res.ok) {
+      const msg = `模型请求失败 (${res?.status ?? 'ERR'})`
       recordLocalUsage({
         scene,
         model: cfg.model,
@@ -253,6 +272,9 @@ export async function completeJson(
     }
   } finally {
     window.clearTimeout(timeout)
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort)
+    }
   }
 }
 
@@ -575,6 +597,16 @@ export async function completeWithTools(
     payload.tool_choice = 'auto'
   }
 
+  const timeoutController = new AbortController()
+  const onExternalAbort = () => timeoutController.abort()
+  if (signal) {
+    if (signal.aborted) {
+      return { success: false, content: null, toolCalls: [], errorMessage: '请求已取消。' }
+    }
+    signal.addEventListener('abort', onExternalAbort, { once: true })
+  }
+  const timer = window.setTimeout(() => timeoutController.abort(), 60_000)
+
   try {
     const res = await fetch(normalizeEndpoint(ai.deepseekBaseUrl), {
       method: 'POST',
@@ -583,7 +615,7 @@ export async function completeWithTools(
         Authorization: `Bearer ${apiKey}`,
       },
       body: JSON.stringify(payload),
-      signal,
+      signal: timeoutController.signal,
     })
 
     const data = await res.json().catch(() => null)
@@ -635,5 +667,8 @@ export async function completeWithTools(
       toolCalls: [],
       errorMessage: e?.message ?? 'Agent 网络请求失败。',
     }
+  } finally {
+    window.clearTimeout(timer)
+    if (signal) signal.removeEventListener('abort', onExternalAbort)
   }
 }

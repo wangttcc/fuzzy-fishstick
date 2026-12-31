@@ -14,6 +14,7 @@ public static class ExportEndpoints
             var decks = await db.Decks.AsNoTracking().OrderBy(d => d.CreatedAt).ToListAsync(ct);
             var items = await db.KnowledgeItems.AsNoTracking().Include(i => i.MemoryState).OrderBy(i => i.CreatedAt).ToListAsync(ct);
             var logs = await db.ReviewLogs.AsNoTracking().OrderByDescending(r => r.ReviewedAt).Take(1000).ToListAsync(ct);
+            var studyPlan = await PlanEndpoints.LoadPlanAsync(db, ct);
 
             if (string.Equals(format, "markdown", StringComparison.OrdinalIgnoreCase))
             {
@@ -49,6 +50,7 @@ public static class ExportEndpoints
                 exportedAt = DateTimeOffset.UtcNow,
                 decks,
                 items = items.Select(ItemEndpoints.ToItemDto),
+                studyPlan,
                 recentReviewLogs = logs.Select(l => new
                 {
                     l.Id,

@@ -16,7 +16,9 @@ import type {
   SessionNextResponse,
   SettingsResponse,
   StatsOverview,
+  StudyPlanConfig,
 } from '../types'
+import { normalizeStudyPlan, toggleTaskInPlan } from '../utils/studyPlan'
 import { getRuntimeConfig, updateStandaloneAiConfig } from '../api/runtimeConfig'
 import { createInitialMemoryState, formatInterval, previewIntervals, reviewMemory } from './fsrs'
 import { evaluateMistakeStatus } from './mistakePolicy'
@@ -40,6 +42,7 @@ import {
   getItem,
   getPreferences,
   getSession,
+  getStudyPlanRaw,
   listDecks,
   listItems,
   listReviewLogs,
@@ -47,6 +50,7 @@ import {
   putItem,
   putSession,
   savePreferences,
+  saveStudyPlanRaw,
 } from './storage'
 import type { LocalDeck } from './seedData'
 
@@ -90,11 +94,120 @@ function toDeckSummary(deck: LocalDeck, items: KnowledgeItemDto[], nowMs: number
 interface LocalImportJobInternal extends ImportJobState {
   startedAtMs: number
   cancelled: boolean
+  abortController: AbortController
   seenTitles: Set<string>
   items: ImportPreviewCard[]
 }
 
 const importJobs = new Map<string, LocalImportJobInternal>()
+const ALLOWED_IMPORT_EXTS = new Set(['.md', '.markdown', '.txt', '.csv', '.json'])
+const MAX_IMPORT_BYTES = 2 * 1024 * 1024
+
+function parseCsvLine(line: string): string[] {
+  const fields: string[] = []
+  let current = ''
+  let inQuotes = false
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i]
+    if (c === '"') {
+      if (inQuotes && i + 1 < line.length && line[i + 1] === '"') {
+        current += '"'
+        i++
+      } else {
+        inQuotes = !inQuotes
+      }
+    } else if (c === ',' && !inQuotes) {
+      fields.push(current.trim())
+      current = ''
+    } else {
+      current += c
+    }
+  }
+  fields.push(current.trim())
+  return fields
+}
+
+function parseLocalJsonFallback(content: string, fallbackMod: string, targetDeck: LocalDeck | null): ImportPreviewCard[] {
+  try {
+    const parsed = JSON.parse(content)
+    const arr = Array.isArray(parsed) ? parsed : [parsed]
+    const out: ImportPreviewCard[] = []
+    for (const el of arr) {
+      if (!el || typeof el !== 'object') continue
+      const payload = el.payload && typeof el.payload === 'object' ? el.payload : el
+      const title =
+        (typeof el.title === 'string' && el.title.trim()) ||
+        (typeof payload.question === 'string' && payload.question.trim()) ||
+        (typeof payload.word === 'string' && payload.word.trim()) ||
+        (typeof payload.name === 'string' && payload.name.trim()) ||
+        (typeof payload.prompt === 'string' && payload.prompt.trim()) ||
+        '未命名知识点'
+      out.push({
+        title,
+        moduleType: typeof el.moduleType === 'string' && el.moduleType ? el.moduleType : fallbackMod,
+        suggestedDeckId: targetDeck?.id ?? null,
+        suggestedDeckName: targetDeck?.name ?? '本地导入卡组',
+        tags: Array.isArray(el.tags) ? el.tags.map((t: any) => String(t)).filter(Boolean) : [],
+        difficultyHint: Number(el.difficultyHint) || 3,
+        payload,
+      })
+    }
+    return out
+  } catch {
+    return []
+  }
+}
+
+function parseLocalCsvFallback(content: string, fallbackMod: string, targetDeck: LocalDeck | null): ImportPreviewCard[] {
+  const lines = content
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+  const out: ImportPreviewCard[] = []
+  for (const line of lines) {
+    const cols = parseCsvLine(line)
+    if (cols.length < 2) continue
+    if (/^(word|question|title)$/i.test(cols[0])) continue
+    const payload =
+      fallbackMod === 'vocab'
+        ? {
+            word: cols[0],
+            meaningZh: cols[1],
+            pos: cols[2] ?? '',
+            phonetic: cols[3] ?? '',
+            examples: cols[4] ? [cols[4]] : [],
+          }
+        : fallbackMod === 'java_qa' || fallbackMod === 'csharp_qa'
+        ? { question: cols[0], answerSummary: cols[1], rubricPoints: [], pitfalls: [], followUps: [] }
+        : {
+            prompt: cols[0],
+            answer: cols[1],
+            keyPoints: cols[2] ? cols[2].split(';').map((x) => x.trim()).filter(Boolean) : [],
+          }
+    out.push({
+      title: cols[0],
+      moduleType: fallbackMod,
+      suggestedDeckId: targetDeck?.id ?? null,
+      suggestedDeckName: targetDeck?.name ?? '本地导入卡组',
+      tags: [],
+      difficultyHint: 3,
+      payload,
+    })
+  }
+  return out
+}
+
+function parseLocalFallback(
+  content: string,
+  format: string,
+  fallbackMod: string,
+  targetDeck: LocalDeck | null
+): ImportPreviewCard[] {
+  const f = (format || 'markdown').toLowerCase()
+  if (f === 'json') return parseLocalJsonFallback(content, fallbackMod, targetDeck)
+  if (f === 'csv') return parseLocalCsvFallback(content, fallbackMod, targetDeck)
+  return parseLocalMarkdownFallback(content, fallbackMod, targetDeck)
+}
 
 function parseLocalMarkdownFallback(content: string, fallbackMod: string, targetDeck: LocalDeck | null): ImportPreviewCard[] {
   const sections = content
@@ -104,7 +217,7 @@ function parseLocalMarkdownFallback(content: string, fallbackMod: string, target
     .filter(Boolean)
 
   if (sections.length === 0) return []
-  return sections.slice(0, 40).map((sec) => {
+  return sections.map((sec) => {
     const lines = sec.split('\n')
     const title = lines[0].replace(/^#{1,3}\s+/, '').trim() || '未命名知识点'
     const body = lines.slice(1).join('\n').trim() || sec
@@ -209,6 +322,7 @@ async function runImportJob(
   job: LocalImportJobInternal,
   input: {
     deckId?: string | null
+    format?: string
     content: string
     useAiSplit: boolean
     autoDetectModule: boolean
@@ -224,7 +338,12 @@ async function runImportJob(
 
     const canUseAi = input.useAiSplit && isAnyAiConfigured()
     if (!canUseAi) {
-      const localItems = parseLocalMarkdownFallback(input.content, targetDeck?.moduleType ?? 'custom_generic', targetDeck)
+      const localItems = parseLocalFallback(
+        input.content,
+        input.format ?? job.format,
+        targetDeck?.moduleType ?? 'custom_generic',
+        targetDeck
+      )
       job.usedAi = false
       job.warning = input.useAiSplit
         ? '手机独立模式未配置 DeepSeek 密钥，已自动使用本地规则快速拆分。'
@@ -268,6 +387,7 @@ async function runImportJob(
             model: input.model || undefined,
             timeoutMs: 110_000,
             scene: '智能导入',
+            signal: job.abortController.signal,
           }
         )
 
@@ -304,7 +424,12 @@ async function runImportJob(
     }
 
     if (job.items.length === 0) {
-      const localItems = parseLocalMarkdownFallback(input.content, targetDeck?.moduleType ?? 'custom_generic', targetDeck)
+      const localItems = parseLocalFallback(
+        input.content,
+        input.format ?? job.format,
+        targetDeck?.moduleType ?? 'custom_generic',
+        targetDeck
+      )
       job.items = localItems
       job.itemCount = localItems.length
       job.warning = 'AI 未提取出有效知识点，已自动回退为本地规则拆分。'
@@ -416,8 +541,8 @@ export const localBackend = {
       name: body.name.trim(),
       description: body.description?.trim() ?? '',
       moduleType: body.moduleType || 'custom_generic',
-      dailyNewLimit: body.dailyNewLimit || 20,
-      targetRetention: body.targetRetention || 0.9,
+      dailyNewLimit: Math.min(200, Math.max(1, Math.round(body.dailyNewLimit || 20))),
+      targetRetention: Math.min(0.99, Math.max(0.7, body.targetRetention || 0.9)),
       createdAt: nowIso,
       updatedAt: nowIso,
     }
@@ -425,8 +550,57 @@ export const localBackend = {
     return toDeckSummary(deck, [], Date.now())
   },
 
+  async updateDeck(
+    id: string,
+    body: {
+      name?: string
+      description?: string
+      dailyNewLimit?: number
+      targetRetention?: number
+    }
+  ): Promise<DeckSummary> {
+    const [decks, items] = await Promise.all([listDecks(), listItems()])
+    const deck = decks.find((d) => d.id === id)
+    if (!deck) throw new Error('卡组不存在')
+    const updated: LocalDeck = {
+      ...deck,
+      name: body.name !== undefined && body.name.trim() ? body.name.trim() : deck.name,
+      description: body.description !== undefined ? body.description.trim() : deck.description,
+      dailyNewLimit:
+        body.dailyNewLimit !== undefined
+          ? Math.min(200, Math.max(1, Math.round(body.dailyNewLimit)))
+          : deck.dailyNewLimit,
+      targetRetention:
+        body.targetRetention !== undefined
+          ? Math.min(0.99, Math.max(0.7, body.targetRetention))
+          : deck.targetRetention,
+      updatedAt: new Date().toISOString(),
+    }
+    await putDeck(updated)
+    return toDeckSummary(updated, items, Date.now())
+  },
+
   async deleteDeck(id: string): Promise<void> {
     await deleteDeckCascade(id)
+  },
+
+  async getStudyPlan(): Promise<StudyPlanConfig> {
+    const raw = (await getStudyPlanRaw()) as Partial<StudyPlanConfig> | undefined
+    return normalizeStudyPlan(raw, new Date())
+  },
+
+  async saveStudyPlan(plan: StudyPlanConfig): Promise<StudyPlanConfig> {
+    const normalized = normalizeStudyPlan(plan, new Date())
+    normalized.updatedAt = new Date().toISOString()
+    await saveStudyPlanRaw(normalized)
+    return normalized
+  },
+
+  async toggleStudyPlanTask(body: { date: string; taskId: string; completed: boolean }): Promise<StudyPlanConfig> {
+    const current = await localBackend.getStudyPlan()
+    const updated = toggleTaskInPlan(current, body.date, body.taskId, body.completed, new Date())
+    await saveStudyPlanRaw(updated)
+    return updated
   },
 
   async getItems(params?: { deckId?: string; keyword?: string; tag?: string; pageSize?: number }) {
@@ -702,14 +876,18 @@ ${kpText}
   async startUploadImportJob(formData: FormData): Promise<ImportJobState> {
     const file = formData.get('file')
     if (!(file instanceof File)) throw new Error('请选择要导入的文件')
+    const ext = file.name.includes('.') ? `.${file.name.split('.').pop()!.toLowerCase()}` : ''
+    if (!ALLOWED_IMPORT_EXTS.has(ext)) {
+      throw new Error('仅支持 .md / .markdown / .txt / .csv / .json 文件')
+    }
+    if (file.size > MAX_IMPORT_BYTES) {
+      throw new Error('文件大小不能超过 2 MB')
+    }
     const content = await file.text()
+    const format = ext === '.json' ? 'json' : ext === '.csv' ? 'csv' : 'markdown'
     return localBackend.startTextImportJob({
       deckId: (formData.get('deckId') as string | null) || null,
-      format: file.name.toLowerCase().endsWith('.json')
-        ? 'json'
-        : file.name.toLowerCase().endsWith('.csv')
-        ? 'csv'
-        : 'markdown',
+      format,
       content,
       useAiSplit: formData.get('useAiSplit') !== 'false',
       autoDetectModule: formData.get('autoDetectModule') !== 'false',
@@ -729,13 +907,15 @@ ${kpText}
     provider?: string | null
     model?: string | null
   }): Promise<ImportJobState> {
-    const chunks = splitMarkdownChunks(body.content, 3500)
+    const normalizedFormat = (body.format || 'markdown').trim().toLowerCase()
+    const safeFormat = normalizedFormat === 'text' ? 'markdown' : normalizedFormat
+    const chunks = safeFormat === 'markdown' ? splitMarkdownChunks(body.content, 3500) : [body.content]
     const safeChunks = chunks.length > 0 ? chunks : [body.content]
     const jobId = uid('job')
     const job: LocalImportJobInternal = {
       jobId,
       fileName: body.fileName ?? null,
-      format: body.format || 'markdown',
+      format: safeFormat,
       status: 'running',
       autoDetectModule: body.autoDetectModule,
       useAiSplit: body.useAiSplit,
@@ -753,10 +933,11 @@ ${kpText}
       items: [],
       startedAtMs: Date.now(),
       cancelled: false,
+      abortController: new AbortController(),
       seenTitles: new Set(),
     }
     importJobs.set(jobId, job)
-    void runImportJob(job, body, safeChunks)
+    void runImportJob(job, { ...body, format: safeFormat }, safeChunks)
     return { ...job, items: [] }
   },
 
@@ -791,6 +972,7 @@ ${kpText}
     job.cancelled = true
     job.status = 'cancelled'
     job.finishedAt = new Date().toISOString()
+    job.abortController.abort()
     return { cancelled: true }
   },
 
@@ -809,7 +991,13 @@ ${kpText}
       try {
         let deck = raw.deckId ? decks.find((d) => d.id === raw.deckId) : undefined
         if (!deck && raw.suggestedDeckName && body.autoCreateDecks) {
-          deck = decks.find((d) => d.name === raw.suggestedDeckName)
+          const targetMod = (raw.moduleType || 'custom_generic').toLowerCase()
+          const targetName = raw.suggestedDeckName.trim().toLowerCase()
+          deck = decks.find(
+            (d) =>
+              d.name.trim().toLowerCase() === targetName &&
+              d.moduleType.toLowerCase() === targetMod
+          )
           if (!deck) {
             const nowIso = new Date().toISOString()
             deck = {
@@ -864,7 +1052,12 @@ ${kpText}
     itemIds?: string[]
     mistakesOnly?: boolean
   }) {
-    const [items, logs, prefs] = await Promise.all([listItems(), listReviewLogs(), getPreferences()])
+    const [items, decks, logs, prefs] = await Promise.all([
+      listItems(),
+      listDecks(),
+      listReviewLogs(),
+      getPreferences(),
+    ])
     const mode = body.mode || 'Daily'
     const now = new Date()
 
@@ -879,30 +1072,58 @@ ${kpText}
       pool = pool.filter((i) => i.tags.some((t) => wanted.has(t.toLowerCase())))
     }
 
+    if (pool.length === 0) {
+      throw new Error('当前筛选条件下没有可学习的知识点')
+    }
+
+    const sortedLogs = logs
+      .slice()
+      .sort((a, b) => b.reviewedAt.localeCompare(a.reviewedAt))
+    const logsByItem = new Map<string, typeof logs>()
+    for (const log of sortedLogs) {
+      const list = logsByItem.get(log.itemId) ?? []
+      list.push(log)
+      logsByItem.set(log.itemId, list)
+    }
+
+    if (body.mistakesOnly) {
+      pool = pool.filter(
+        (i) =>
+          evaluateMistakeStatus(
+            i.memoryState?.state ?? 'New',
+            i.memoryState?.lapses ?? 0,
+            logsByItem.get(i.id) ?? []
+          ).isActiveMistake
+      )
+      if (pool.length === 0) {
+        throw new Error('当前筛选条件下没有待强化错题')
+      }
+    }
+
     const lastRatingByItem = new Map<string, number>()
-    for (const log of logs) {
+    for (const log of sortedLogs) {
       if (!lastRatingByItem.has(log.itemId)) lastRatingByItem.set(log.itemId, log.finalRating)
     }
 
-    const queue =
-      body.itemIds && body.itemIds.length > 0
-        ? pool.map((i) => i.id)
-        : buildStudyQueue(
-            pool.map((i) => ({
-              itemId: i.id,
-              deckId: i.deckId,
-              state: i.memoryState?.state ?? 'New',
-              dueAt: i.memoryState?.dueAt ?? now.toISOString(),
-              lastReviewAt: i.memoryState?.lastReviewAt ?? null,
-              createdAt: i.createdAt,
-              lapses: i.memoryState?.lapses ?? 0,
-              lastFinalRating: lastRatingByItem.get(i.id) ?? null,
-            })),
-            mode,
-            prefs.dailyNewLimit,
-            body.limit,
-            now
-          )
+    const deckDailyLimit = body.deckId
+      ? decks.find((d) => d.id === body.deckId)?.dailyNewLimit ?? prefs.dailyNewLimit
+      : prefs.dailyNewLimit
+
+    const candidates = pool.map((i) => ({
+      itemId: i.id,
+      deckId: i.deckId,
+      state: i.memoryState?.state ?? 'New',
+      dueAt: i.memoryState?.dueAt ?? now.toISOString(),
+      lastReviewAt: i.memoryState?.lastReviewAt ?? null,
+      createdAt: i.createdAt,
+      lapses: i.memoryState?.lapses ?? 0,
+      lastFinalRating: lastRatingByItem.get(i.id) ?? null,
+    }))
+
+    let queue = buildStudyQueue(candidates, mode, deckDailyLimit, body.limit, now)
+    if (queue.length === 0 && mode !== 'Cram') {
+      queue = buildStudyQueue(candidates, 'Cram', deckDailyLimit, body.limit, now)
+    }
 
     if (queue.length === 0) {
       throw new Error('当前筛选条件下没有可学习的知识点')
@@ -928,6 +1149,10 @@ ${kpText}
     if (!session) throw new Error('学习会话不存在')
 
     if (session.completedCount >= session.queueItemIds.length) {
+      if (!session.finishedAt) {
+        session.finishedAt = new Date().toISOString()
+        await putSession(session)
+      }
       return {
         done: true,
         sessionId,
@@ -952,6 +1177,8 @@ ${kpText}
         ? quizTypeOverride
         : session.mode === 'Feynman' && meta.supportedQuizTypes.includes('Feynman')
         ? 'Feynman'
+        : session.mode === 'Interview' && meta.supportedQuizTypes.includes('OpenQa')
+        ? 'OpenQa'
         : meta.defaultQuizType
 
     const ms = item.memoryState ?? createInitialMemoryState(new Date())
@@ -1034,6 +1261,9 @@ ${kpText}
       requeueOnAgain?: boolean
     }
   ) {
+    if (!Number.isInteger(body.finalRating) || body.finalRating < 1 || body.finalRating > 4) {
+      throw new Error('评级必须是 1~4 之间的整数')
+    }
     const [session, item, decks, prefs] = await Promise.all([
       getSession(sessionId),
       getItem(body.itemId),
@@ -1042,6 +1272,9 @@ ${kpText}
     ])
     if (!session) throw new Error('学习会话不存在')
     if (!item) throw new Error('知识点不存在')
+    if (session.completedCount >= session.queueItemIds.length) {
+      throw new Error('本轮抽查已完成，请勿重复提交评级')
+    }
 
     const now = new Date()
     const deck = decks.find((d) => d.id === item.deckId)
@@ -1197,15 +1430,15 @@ ${kpText}
 
     const results: MistakeItem[] = []
     for (const it of items) {
-      const itemLogs = logsByItem.get(it.id) ?? []
+      const itemLogs = (logsByItem.get(it.id) ?? [])
+        .slice()
+        .sort((a, b) => b.reviewedAt.localeCompare(a.reviewedAt))
       const ms = it.memoryState
       const status = evaluateMistakeStatus(ms?.state ?? 'New', ms?.lapses ?? 0, itemLogs)
       if (!status.isActiveMistake) continue
       if (tag && !it.tags.some((t) => t.toLowerCase() === tag.trim().toLowerCase())) continue
 
-      const latestLog = itemLogs
-        .slice()
-        .sort((a, b) => b.reviewedAt.localeCompare(a.reviewedAt))[0]
+      const latestLog = itemLogs[0]
 
       results.push({
         itemId: it.id,
@@ -1228,7 +1461,12 @@ ${kpText}
       })
     }
 
-    return results.sort((a, b) => b.lapses - a.lapses || (a.lastScore ?? 1) - (b.lastScore ?? 1))
+    return results.sort(
+      (a, b) =>
+        a.consecutiveCorrect - b.consecutiveCorrect ||
+        b.lapses - a.lapses ||
+        (a.lastScore ?? 1) - (b.lastScore ?? 1)
+    )
   },
 
   async exportBackup(format: 'json' | 'markdown') {
@@ -1255,10 +1493,15 @@ ${kpText}
       }
     }
 
+    const studyPlan = await localBackend.getStudyPlan()
     return {
       filename: `d_teacher_local_backup_${dateStamp}.json`,
       mimeType: 'application/json; charset=utf-8',
-      content: JSON.stringify({ exportedAt: new Date().toISOString(), decks, items, recentReviewLogs: logs.slice(0, 1000) }, null, 2),
+      content: JSON.stringify(
+        { exportedAt: new Date().toISOString(), decks, items, studyPlan, recentReviewLogs: logs.slice(0, 1000) },
+        null,
+        2
+      ),
     }
   },
 }

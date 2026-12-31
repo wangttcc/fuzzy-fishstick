@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from 'react'
 import { api } from '../api/client'
+import { getRuntimeScopeKey, subscribeRuntimeConfig } from '../api/runtimeConfig'
 import type { DeckSummary, ImportCommitResponse, ImportJobState, ImportPreviewCard } from '../types'
 import { useCompanion } from './CompanionContext'
 
@@ -62,6 +63,7 @@ interface ImportJobContextValue {
   cards: EditableImportCard[]
   commitResult: ImportCommitResponse | null
   firstTargetDeckId: string | null
+  committing: boolean
   error: string
   // Preserved draft inputs
   inputSource: ImportInputSource
@@ -127,7 +129,11 @@ export function ImportJobProvider({ children }: { children: ReactNode }) {
   const [cards, setCards] = useState<EditableImportCard[]>([])
   const [commitResult, setCommitResult] = useState<ImportCommitResponse | null>(null)
   const [firstTargetDeckId, setFirstTargetDeckId] = useState<string | null>(null)
+  const [committing, setCommitting] = useState(false)
   const [error, setError] = useState('')
+  const scopeKeyRef = useRef<string>(getRuntimeScopeKey())
+  const commitLockRef = useRef(false)
+  const pollFailCountRef = useRef(0)
 
   const initialDraftRef = useRef<ImportDraftState | null>(null)
   if (!initialDraftRef.current) {
@@ -188,15 +194,43 @@ export function ImportJobProvider({ children }: { children: ReactNode }) {
     })
   }, [])
 
-  // Background polling detached from any specific page component
+  // Reset state when switching runtime mode/serverUrl
+  useEffect(() => {
+    return subscribeRuntimeConfig((cfg) => {
+      const nextScope = getRuntimeScopeKey(cfg)
+      if (nextScope === scopeKeyRef.current) return
+      scopeKeyRef.current = nextScope
+      pollFailCountRef.current = 0
+      commitLockRef.current = false
+      syncedKeysRef.current.clear()
+      notifiedJobRef.current = null
+      setActiveJob(null)
+      setCards([])
+      setCommitResult(null)
+      setFirstTargetDeckId(null)
+      setCommitting(false)
+      setTargetDeckId('')
+      setSelectedFile(null)
+      setPasteContent('')
+      setError('')
+    })
+  }, [])
+
+  // Background polling detached from any specific page component (non-overlapping recursive timeout)
   const activeJobId = activeJob?.jobId
   const activeJobStatus = activeJob?.status
   useEffect(() => {
     if (!activeJobId || activeJobStatus !== 'running') return
+    let disposed = false
+    let timer: number | null = null
+    pollFailCountRef.current = 0
 
-    const timer = window.setInterval(async () => {
+    const pollOnce = async () => {
+      if (disposed) return
       try {
         const detail = await api.getImportJob(activeJobId)
+        if (disposed) return
+        pollFailCountRef.current = 0
         setActiveJob(detail)
         if (detail.items && detail.items.length > 0) {
           mergeIncomingItems(detail.items)
@@ -210,16 +244,39 @@ export function ImportJobProvider({ children }: { children: ReactNode }) {
           } else {
             triggerWrong('文档里暂时没识别出知识点，换个格式或补充标题试试~')
           }
-        } else if (detail.status === 'failed' && notifiedJobRef.current !== detail.jobId) {
+          return
+        }
+        if (detail.status === 'failed' && notifiedJobRef.current !== detail.jobId) {
           notifiedJobRef.current = detail.jobId
           triggerWrong(detail.error ?? '文档后台解析失败')
+          return
         }
-      } catch {
-        // Keep polling gracefully on transient error
+        if (detail.status !== 'running') {
+          return
+        }
+      } catch (e: any) {
+        if (disposed) return
+        const msg = String(e?.message ?? '')
+        const isNotFound = msg.includes('404') || msg.includes('不存在') || msg.includes('过期')
+        pollFailCountRef.current++
+        if (isNotFound || pollFailCountRef.current >= 3) {
+          const errText = isNotFound ? '解析任务已失效或服务已切换，请重新发起解析。' : `无法获取解析进度：${msg || '网络异常'}`
+          setActiveJob((prev) => (prev ? { ...prev, status: 'failed', error: errText } : prev))
+          setError(errText)
+          triggerWrong(errText)
+          return
+        }
       }
-    }, 1000)
+      if (!disposed) {
+        timer = window.setTimeout(() => void pollOnce(), 1000)
+      }
+    }
 
-    return () => window.clearInterval(timer)
+    timer = window.setTimeout(() => void pollOnce(), 1000)
+    return () => {
+      disposed = true
+      if (timer !== null) window.clearTimeout(timer)
+    }
   }, [activeJobId, activeJobStatus, mergeIncomingItems, triggerCorrect, triggerWrong])
 
   const resetForNewJob = (decks: DeckSummary[]) => {
@@ -282,10 +339,11 @@ export function ImportJobProvider({ children }: { children: ReactNode }) {
     if (!activeJob) return
     try {
       await api.cancelImportJob(activeJob.jobId)
+    } catch {
+      // ignore backend error so UI is never deadlocked
+    } finally {
       setActiveJob((prev) => (prev ? { ...prev, status: 'cancelled' } : prev))
       triggerNotice('idle', '已取消后台文档解析任务。')
-    } catch {
-      // ignore
     }
   }
 
@@ -309,38 +367,48 @@ export function ImportJobProvider({ children }: { children: ReactNode }) {
   }
 
   const commitSelected: ImportJobContextValue['commitSelected'] = async ({ defaultDeckId, autoCreateDecks }) => {
+    if (commitLockRef.current) return null
     const selected = cards.filter((c) => c.selected)
     if (selected.length === 0) {
       setError('请至少勾选 1 条要加入题库的知识点。')
       return null
     }
-    const payloadItems = selected.map((c) => {
-      const isAutoNew = c.targetDeckValue.startsWith('__auto__::')
-      return {
-        title: c.title.trim() || '未命名知识点',
-        moduleType: c.moduleType,
-        deckId: isAutoNew ? null : c.targetDeckValue || null,
-        suggestedDeckName: isAutoNew ? c.targetDeckValue.slice('__auto__::'.length) : c.suggestedDeckName,
-        tags: c.tags,
-        payload: c.payload,
-        difficultyHint: c.difficultyHint,
-      }
-    })
+    commitLockRef.current = true
+    setCommitting(true)
+    setError('')
+    try {
+      const payloadItems = selected.map((c) => {
+        const isAutoNew = c.targetDeckValue.startsWith('__auto__::')
+        return {
+          title: c.title.trim() || '未命名知识点',
+          moduleType: c.moduleType,
+          deckId: isAutoNew ? null : c.targetDeckValue || null,
+          suggestedDeckName: isAutoNew ? c.targetDeckValue.slice('__auto__::'.length) : c.suggestedDeckName,
+          tags: c.tags,
+          payload: c.payload,
+          difficultyHint: c.difficultyHint,
+        }
+      })
 
-    const res = await api.commitImport({
-      defaultDeckId: defaultDeckId ?? null,
-      autoCreateDecks,
-      items: payloadItems,
-    })
+      const res = await api.commitImport({
+        defaultDeckId: defaultDeckId ?? null,
+        autoCreateDecks,
+        items: payloadItems,
+      })
 
-    setCommitResult(res)
-    const firstExisting = payloadItems.find((x) => x.deckId)?.deckId
-    setFirstTargetDeckId(res.createdDecks[0]?.id ?? firstExisting ?? defaultDeckId ?? null)
-    setCards([])
-    setActiveJob(null)
-    syncedKeysRef.current.clear()
-    triggerCorrect(`已成功转化入库 ${res.imported} 条新题！`)
-    return res
+      setCommitResult(res)
+      const firstExisting = payloadItems.find((x) => x.deckId)?.deckId
+      setFirstTargetDeckId(res.createdDecks[0]?.id ?? firstExisting ?? defaultDeckId ?? null)
+      setCards([])
+      setActiveJob(null)
+      syncedKeysRef.current.clear()
+      clearDraftInputs()
+      triggerCorrect(`已成功转化入库 ${res.imported} 条新题！`)
+      return res
+    } finally {
+      commitLockRef.current = false
+      setCommitting(false)
+    }
   }
 
   return (
@@ -350,6 +418,7 @@ export function ImportJobProvider({ children }: { children: ReactNode }) {
         cards,
         commitResult,
         firstTargetDeckId,
+        committing,
         error,
         inputSource,
         setInputSource,

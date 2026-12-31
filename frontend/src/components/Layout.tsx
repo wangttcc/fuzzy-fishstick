@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import {
   LayoutDashboard,
@@ -11,19 +11,24 @@ import {
   Loader2,
   PenLine,
   BookOpen,
-  Maximize2,
   Minimize2,
   Play,
   Pause,
   Bot,
+  Menu,
+  X,
 } from 'lucide-react'
 import { App as CapApp } from '@capacitor/app'
 import { Capacitor } from '@capacitor/core'
 import { useTheme, THEMES, FONTS } from '../context/ThemeContext'
 import { useCompanion } from '../context/CompanionContext'
 import { useImportJob } from '../context/ImportJobContext'
+import { useAgentChat } from '../context/AgentChatContext'
+import { useOptimizeJob } from '../context/OptimizeJobContext'
+import { useStudyRuntime } from '../context/StudyRuntimeContext'
 import { api } from '../api/client'
 import { isDesktopWebView } from '../utils/fullscreen'
+import { getActiveStudySessionId, getStudyReturnTarget, setActiveStudySessionId } from '../utils/studyNav'
 import { CompanionPanel } from './CompanionPanel'
 import { CompanionBottomSheet, formatClock } from './CompanionBottomSheet'
 import { getCompanionDisplayName, getCompanionImage } from './companionAssets'
@@ -55,48 +60,98 @@ export function Layout() {
     pausePomodoro,
   } = useCompanion()
   const { activeJob, cards } = useImportJob()
+  const { busy: agentBusy } = useAgentChat()
+  const { batchJob } = useOptimizeJob()
+  const { activeSessionId } = useStudyRuntime()
   const [sheetOpen, setSheetOpen] = useState(false)
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false)
   const [launchingStudy, setLaunchingStudy] = useState(false)
+  const [exitToast, setExitToast] = useState(false)
 
   const currentFontName = FONTS.find((f) => f.id === font)?.name ?? '字体'
   const currentAvatar = getCompanionImage(companion, mood)
   const companionName = getCompanionDisplayName(companion)
 
-  // Browser-mode F11 shortcut (WPF host handles F11 & Esc natively)
+  const stateRef = useRef({
+    sheetOpen,
+    moreMenuOpen,
+    isFullscreen,
+    pathname: location.pathname,
+    locationState: location.state,
+  })
+  stateRef.current = {
+    sheetOpen,
+    moreMenuOpen,
+    isFullscreen,
+    pathname: location.pathname,
+    locationState: location.state,
+  }
+  const lastBackPressRef = useRef(0)
+
+  // Browser-mode F11 & Escape shortcuts (WPF host handles F11 & Esc natively)
   useEffect(() => {
     if (isDesktopWebView()) return
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'F11') {
         e.preventDefault()
         toggleFullscreen()
+      } else if (e.key === 'Escape' && isFullscreen && !sheetOpen && !moreMenuOpen) {
+        e.preventDefault()
+        exitFullscreen()
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [toggleFullscreen])
+  }, [toggleFullscreen, exitFullscreen, isFullscreen, sheetOpen, moreMenuOpen])
 
-  // Android hardware back button support
+  // Android hardware back button support (registered once with refs to prevent race)
   useEffect(() => {
     if (!Capacitor.isNativePlatform()) return
-    const subPromise = CapApp.addListener('backButton', () => {
-      if (sheetOpen) {
+    const subPromise = CapApp.addListener('backButton', ({ canGoBack }) => {
+      const cur = stateRef.current
+      if (cur.moreMenuOpen) {
+        setMoreMenuOpen(false)
+        return
+      }
+      if (cur.sheetOpen) {
         setSheetOpen(false)
         return
       }
-      if (location.pathname !== '/') {
-        navigate(-1)
+      if (cur.isFullscreen) {
+        exitFullscreen()
         return
       }
-      void CapApp.exitApp()
+      if (cur.pathname.startsWith('/study/')) {
+        const sid = cur.pathname.split('/')[2]
+        const target = getStudyReturnTarget(sid, cur.locationState)
+        navigate(target.returnTo, { replace: true })
+        return
+      }
+      if (cur.pathname !== '/') {
+        if (canGoBack) {
+          navigate(-1)
+        } else {
+          navigate('/', { replace: true })
+        }
+        return
+      }
+      const now = Date.now()
+      if (now - lastBackPressRef.current < 2000) {
+        void CapApp.exitApp()
+      } else {
+        lastBackPressRef.current = now
+        setExitToast(true)
+        window.setTimeout(() => setExitToast(false), 2000)
+      }
     })
     return () => {
       void subPromise.then((h) => h.remove())
     }
-  }, [sheetOpen, location.pathname, navigate])
+  }, [navigate, exitFullscreen])
 
   async function handleMobileStudyTab() {
     if (location.pathname.startsWith('/study') || launchingStudy) return
-    const lastId = sessionStorage.getItem('dteacher_last_session_id')
+    const lastId = getActiveStudySessionId()
     if (lastId) {
       navigate(`/study/${lastId}`)
       return
@@ -104,10 +159,12 @@ export function Layout() {
     try {
       setLaunchingStudy(true)
       const res = await api.createSession({ mode: 'Daily' })
+      setActiveStudySessionId(res.id)
       navigate(`/study/${res.id}`)
     } catch {
       try {
         const cram = await api.createSession({ mode: 'Cram', updateFsrs: false })
+        setActiveStudySessionId(cram.id)
         navigate(`/study/${cram.id}`)
       } catch {
         navigate('/decks')
@@ -117,13 +174,15 @@ export function Layout() {
     }
   }
 
-  const isPlanActive = location.pathname === '/'
+  const isPlanActive = location.pathname === '/' || location.pathname.startsWith('/plan')
   const isReviewActive = location.pathname.startsWith('/review')
   const isStudyActive = location.pathname.startsWith('/study')
   const isLibraryActive =
     location.pathname.startsWith('/decks') ||
     location.pathname.startsWith('/mistakes') ||
-    location.pathname.startsWith('/settings')
+    location.pathname.startsWith('/settings') ||
+    location.pathname.startsWith('/agent') ||
+    location.pathname.startsWith('/import')
 
   return (
     <div className="dt-app h-[100dvh] w-screen overflow-hidden flex flex-col md:flex-row relative">
@@ -194,10 +253,58 @@ export function Layout() {
                 }
               >
                 <Icon className="w-4 h-4 shrink-0" />
-                <span>{label}</span>
+                <span className="flex-1 truncate">{label}</span>
+                {to === '/agent' && agentBusy && (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" style={{ color: 'var(--accent)' }} />
+                )}
               </NavLink>
             ))}
           </nav>
+
+          {/* Continue active study session pill */}
+          {activeSessionId && !location.pathname.startsWith('/study/') && (
+            <NavLink
+              to={`/study/${activeSessionId}`}
+              className="block p-2.5 text-xs transition"
+              style={{
+                backgroundColor: 'var(--bg-surface)',
+                border: '2px solid var(--accent)',
+                borderRadius: 'var(--radius-btn)',
+                boxShadow: '2px 2px 0 var(--border-color)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              <div className="flex items-center justify-between gap-1.5 font-bold">
+                <span className="inline-flex items-center gap-1.5 truncate">
+                  <PenLine className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
+                  继续进行中的抽查
+                </span>
+                <span style={{ color: 'var(--accent)' }}>→</span>
+              </div>
+            </NavLink>
+          )}
+
+          {/* Live background batch optimize task pill */}
+          {batchJob?.status === 'running' && (
+            <NavLink
+              to="/decks"
+              className="block p-2.5 text-xs transition"
+              style={{
+                backgroundColor: 'var(--accent-soft)',
+                border: '2px solid var(--border-color)',
+                borderRadius: 'var(--radius-btn)',
+                boxShadow: '2px 2px 0 var(--border-color)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              <div className="flex items-center gap-1.5 font-bold">
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" style={{ color: 'var(--accent)' }} />
+                <span className="truncate">
+                  批量优化中 {batchJob.done}/{batchJob.total}
+                </span>
+              </div>
+            </NavLink>
+          )}
 
           {/* Live background import task pill */}
           {(activeJob?.status === 'running' || cards.length > 0) && (
@@ -302,25 +409,88 @@ export function Layout() {
           </div>
         </NavLink>
 
-        {/* Clickable Mini Whale Companion & Pomodoro Pill */}
-        <button
-          type="button"
-          onClick={() => setSheetOpen(true)}
-          className="dt-btn-secondary px-2 py-1 inline-flex items-center gap-1.5 text-xs shrink-0"
-          title={`点开${companionName}伴学与番茄钟抽屉`}
-        >
-          <img
-            src={currentAvatar}
-            alt={companionName}
-            className="w-6 h-6 rounded-full object-cover object-top shrink-0"
-            style={{ border: '1.5px solid var(--border-color)' }}
-          />
-          <span className="font-mono font-bold tabular-nums">{formatClock(secondsLeft)}</span>
-          {isRunning && (
-            <span className="w-1.5 h-1.5 rounded-full animate-pulse" style={{ backgroundColor: 'var(--accent)' }} />
-          )}
-        </button>
+        {/* Right controls: Companion Pill + More Menu */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => setSheetOpen(true)}
+            className="dt-btn-secondary px-2 py-1 inline-flex items-center gap-1.5 text-xs shrink-0"
+            title={`点开${companionName}伴学与番茄钟抽屉`}
+            aria-label={`打开${companionName}伴学与番茄钟`}
+          >
+            <img
+              src={currentAvatar}
+              alt={companionName}
+              className="w-6 h-6 rounded-full object-cover object-top shrink-0"
+              style={{ border: '1.5px solid var(--border-color)' }}
+            />
+            <span className="font-mono font-bold tabular-nums">{formatClock(secondsLeft)}</span>
+            {isRunning && (
+              <span className="w-1.5 h-1.5 rounded-full animate-pulse" style={{ backgroundColor: 'var(--accent)' }} />
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => setMoreMenuOpen((v) => !v)}
+            className="dt-btn-secondary p-1.5 inline-flex items-center justify-center shrink-0"
+            aria-label="更多功能菜单"
+            title="更多功能"
+          >
+            {moreMenuOpen ? <X className="w-4 h-4" /> : <Menu className="w-4 h-4" />}
+          </button>
+        </div>
       </header>
+      )}
+
+      {/* Mobile More Menu Drawer */}
+      {!isFullscreen && moreMenuOpen && (
+        <div className="md:hidden fixed inset-0 z-50 flex flex-col">
+          <div
+            className="absolute inset-0 bg-black/40"
+            onClick={() => setMoreMenuOpen(false)}
+            aria-hidden="true"
+          />
+          <div
+            className="relative z-10 mt-14 mx-3 dt-panel p-3 space-y-1.5"
+            role="menu"
+            aria-label="更多功能"
+          >
+            {[
+              { to: '/agent', label: 'D老师助教', icon: Bot, badge: agentBusy ? '回复中' : undefined },
+              { to: '/import', label: '智能导入', icon: Sparkles, badge: activeJob?.status === 'running' ? '解析中' : undefined },
+              { to: '/mistakes', label: '错题本', icon: AlertTriangle },
+              { to: '/settings', label: '外观与设置', icon: Settings },
+            ].map(({ to, label, icon: Icon, badge }) => (
+              <NavLink
+                key={to}
+                to={to}
+                onClick={() => setMoreMenuOpen(false)}
+                className={({ isActive }) =>
+                  `dt-nav-item flex items-center gap-2.5 px-3 py-2.5 text-sm font-semibold ${
+                    isActive ? 'dt-nav-item-active' : ''
+                  }`
+                }
+              >
+                <Icon className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
+                <span className="flex-1">{label}</span>
+                {badge && (
+                  <span className="text-[11px] font-bold" style={{ color: 'var(--accent)' }}>
+                    {badge}
+                  </span>
+                )}
+              </NavLink>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {exitToast && (
+        <div
+          className="md:hidden fixed bottom-20 left-1/2 -translate-x-1/2 z-50 dt-panel px-4 py-2 text-xs font-bold"
+          style={{ boxShadow: '2px 2px 0 var(--border-color)' }}
+        >
+          再按一次返回键退出应用
+        </div>
       )}
 
       {/* Mobile Global Async Import Progress Banner */}

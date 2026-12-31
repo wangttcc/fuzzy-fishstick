@@ -1,13 +1,23 @@
-import { MarkdownContent } from '../components/MarkdownContent'
+import { ClozeToken, MarkdownContent } from '../components/MarkdownContent'
 import type { ModuleQuizViewProps, ModuleReferenceViewProps } from './registry'
 
 export function RubricQaQuizView({ quiz }: ModuleQuizViewProps) {
   return (
-    <div
-      className="text-lg font-semibold leading-relaxed"
-      style={{ color: 'var(--text-primary)' }}
-    >
-      {quiz.question}
+    <div className="space-y-2 min-w-0">
+      <div
+        className="text-lg font-semibold leading-relaxed break-words"
+        style={{ color: 'var(--text-primary)' }}
+      >
+        {quiz.question}
+      </div>
+      {quiz.instruction && (
+        <div
+          className="text-xs px-2.5 py-1 rounded inline-block"
+          style={{ backgroundColor: 'var(--accent-soft)', color: 'var(--accent)' }}
+        >
+          {quiz.instruction}
+        </div>
+      )}
     </div>
   )
 }
@@ -24,7 +34,7 @@ export function RubricQaReferenceView({
   const followUps = Array.isArray(payload.followUps) ? payload.followUps.filter(Boolean) : []
 
   return (
-    <div className="space-y-3.5 text-sm">
+    <div className="space-y-3.5 text-sm min-w-0">
       {mnemonic && (
         <div
           className="px-3.5 py-2.5 rounded-r text-sm leading-relaxed"
@@ -37,7 +47,9 @@ export function RubricQaReferenceView({
           <span className="font-extrabold mr-1.5" style={{ color: 'var(--accent)' }}>
             记忆口诀
           </span>
-          <span className="font-semibold">{mnemonic}</span>
+          <ClozeToken active={cloakBold} resetKey={`${cloakResetKey ?? ''}-mn`} className="font-semibold">
+            {mnemonic}
+          </ClozeToken>
         </div>
       )}
 
@@ -46,7 +58,7 @@ export function RubricQaReferenceView({
           参考答案
         </div>
         <div
-          className="p-3 rounded-lg"
+          className="p-3 rounded-lg overflow-x-auto"
           style={{
             backgroundColor: 'var(--bg-surface-alt)',
             border: '1px solid var(--border-color)',
@@ -88,7 +100,10 @@ export function RubricQaReferenceView({
                 <div className="min-w-0 flex-1 leading-relaxed">
                   {r.key && (
                     <span className="font-bold mr-1.5" style={{ color: 'var(--accent)' }}>
-                      {r.key}：
+                      <ClozeToken active={cloakBold} resetKey={`${cloakResetKey ?? ''}-rk-${idx}`}>
+                        {r.key}
+                      </ClozeToken>
+                      ：
                     </span>
                   )}
                   <MarkdownContent
@@ -115,7 +130,13 @@ export function RubricQaReferenceView({
           <div className="font-bold text-xs">易错点提醒</div>
           <ul className="list-disc pl-4 space-y-1 text-xs leading-relaxed">
             {pitfalls.map((pit: string, idx: number) => (
-              <li key={idx}>{pit}</li>
+              <li key={idx}>
+                <MarkdownContent
+                  content={pit}
+                  cloakBold={cloakBold}
+                  cloakResetKey={`${cloakResetKey ?? ''}-pit-${idx}`}
+                />
+              </li>
             ))}
           </ul>
         </div>
@@ -130,7 +151,7 @@ export function RubricQaReferenceView({
             {followUps.map((q: string, idx: number) => (
               <span
                 key={idx}
-                className="px-2.5 py-1 text-xs rounded-md"
+                className="px-2.5 py-1 text-xs rounded-md break-words"
                 style={{
                   backgroundColor: 'var(--bg-surface-alt)',
                   color: 'var(--text-secondary)',
@@ -146,7 +167,7 @@ export function RubricQaReferenceView({
 
       {payload.codeSnippet && (
         <pre
-          className="p-3 rounded-lg overflow-x-auto text-xs font-mono leading-relaxed"
+          className="p-3 rounded-lg overflow-x-auto text-xs font-mono leading-relaxed max-w-full"
           style={{
             backgroundColor: '#0F172A',
             color: '#E2E8F0',

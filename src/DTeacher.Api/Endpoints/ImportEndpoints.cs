@@ -638,7 +638,10 @@ public static class ImportEndpoints
         var result = new List<ImportPreviewCardDto>();
         foreach (var el in arr)
         {
-            var title = el.TryGetProperty("title", out var t) ? t.GetString()?.Trim() ?? "" : "";
+            if (el.ValueKind != JsonValueKind.Object) continue;
+            var title = el.TryGetProperty("title", out var t) && t.ValueKind == JsonValueKind.String
+                ? t.GetString()?.Trim() ?? ""
+                : "";
             var tags = el.TryGetProperty("tags", out var tg) && tg.ValueKind == JsonValueKind.Array
                 ? tg.EnumerateArray().Select(x => x.GetString() ?? "").Where(x => x.Length > 0).ToList()
                 : [];
@@ -652,6 +655,40 @@ public static class ImportEndpoints
         return result;
     }
 
+    private static string[] ParseCsvLine(string line)
+    {
+        var fields = new List<string>();
+        var current = new System.Text.StringBuilder();
+        var inQuotes = false;
+        for (var i = 0; i < line.Length; i++)
+        {
+            var c = line[i];
+            if (c == '"')
+            {
+                if (inQuotes && i + 1 < line.Length && line[i + 1] == '"')
+                {
+                    current.Append('"');
+                    i++;
+                }
+                else
+                {
+                    inQuotes = !inQuotes;
+                }
+            }
+            else if (c == ',' && !inQuotes)
+            {
+                fields.Add(current.ToString().Trim());
+                current.Clear();
+            }
+            else
+            {
+                current.Append(c);
+            }
+        }
+        fields.Add(current.ToString().Trim());
+        return fields.ToArray();
+    }
+
     internal static List<ImportPreviewCardDto> ParseCsvItems(string content, string moduleType, Deck? targetDeck)
     {
         var lines = content.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
@@ -659,7 +696,7 @@ public static class ImportEndpoints
 
         foreach (var line in lines)
         {
-            var cols = line.Split(',').Select(c => c.Trim()).ToArray();
+            var cols = ParseCsvLine(line);
             if (cols.Length < 2) continue;
             if (cols[0].Equals("word", StringComparison.OrdinalIgnoreCase) ||
                 cols[0].Equals("question", StringComparison.OrdinalIgnoreCase) ||
@@ -701,7 +738,7 @@ public static class ImportEndpoints
     internal static List<ImportPreviewCardDto> ParseMarkdownItems(string content, string moduleType, Deck? targetDeck)
     {
         var normalized = content.Replace("\r\n", "\n");
-        var blocks = normalized.Split("\n## ", StringSplitOptions.RemoveEmptyEntries);
+        var blocks = System.Text.RegularExpressions.Regex.Split(normalized, @"(?m)^#{1,3}\s+");
         var result = new List<ImportPreviewCardDto>();
 
         foreach (var raw in blocks)

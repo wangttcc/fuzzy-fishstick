@@ -35,6 +35,7 @@ export function SmartImportPage() {
     cards,
     commitResult,
     firstTargetDeckId,
+    committing,
     error,
     inputSource,
     setInputSource,
@@ -68,7 +69,6 @@ export function SmartImportPage() {
   const [modules, setModules] = useState<LearningModuleMeta[]>([])
 
   const [dragging, setDragging] = useState(false)
-  const [committing, setCommitting] = useState(false)
 
   useEffect(() => {
     Promise.all([api.getDecks(), api.getModules()])
@@ -82,8 +82,85 @@ export function SmartImportPage() {
       .catch((e) => setError(e.message))
   }, [setError, setTargetDeckId])
 
+  function convertPayloadForModule(
+    nextType: string,
+    payload: Record<string, any>,
+    title: string
+  ): Record<string, any> {
+    const p = payload ?? {}
+    const textMain = p.question ?? p.prompt ?? p.name ?? p.word ?? title
+    const answerMain = p.answerSummary ?? p.answer ?? p.coreIdea ?? p.meaningZh ?? ''
+    if (nextType === 'vocab') {
+      return {
+        ...p,
+        word: p.word ?? textMain,
+        meaningZh: p.meaningZh ?? answerMain,
+        examples: Array.isArray(p.examples) ? p.examples : [],
+      }
+    }
+    if (nextType === 'java_qa' || nextType === 'csharp_qa') {
+      const rubricPoints = Array.isArray(p.rubricPoints)
+        ? p.rubricPoints
+        : Array.isArray(p.keyPoints)
+        ? p.keyPoints.map((k: string, idx: number) => ({ key: `要点${idx + 1}`, description: String(k), weight: 1 }))
+        : []
+      return {
+        ...p,
+        question: p.question ?? textMain,
+        answerSummary: p.answerSummary ?? answerMain,
+        rubricPoints,
+        pitfalls: Array.isArray(p.pitfalls) ? p.pitfalls : [],
+        followUps: Array.isArray(p.followUps) ? p.followUps : [],
+      }
+    }
+    if (nextType === 'algorithm') {
+      return {
+        ...p,
+        name: p.name ?? textMain,
+        coreIdea: p.coreIdea ?? answerMain,
+        edgeCases: Array.isArray(p.edgeCases) ? p.edgeCases : [],
+      }
+    }
+    const keyPoints = Array.isArray(p.keyPoints)
+      ? p.keyPoints
+      : Array.isArray(p.rubricPoints)
+      ? p.rubricPoints.map((r: any) => (r.key ? `${r.key}: ${r.description ?? ''}` : String(r.description ?? '')))
+      : []
+    return {
+      ...p,
+      prompt: p.prompt ?? textMain,
+      answer: p.answer ?? answerMain,
+      keyPoints,
+    }
+  }
+
+  function handleToggleAutoCreateDecks(checked: boolean) {
+    setAutoCreateDecks(checked)
+    if (!checked && decks.length > 0) {
+      cards.forEach((c) => {
+        if (c.targetDeckValue.startsWith('__auto__::')) {
+          const fallback =
+            (targetDeckId && decks.some((d) => d.id === targetDeckId) ? targetDeckId : null) ??
+            decks.find((d) => d.moduleType === c.moduleType)?.id ??
+            decks[0].id
+          updateCard(c._key, { targetDeckValue: fallback })
+        }
+      })
+    }
+  }
+
   function handleFilePicked(file: File | null) {
     if (!file) return
+    const allowed = ['.md', '.markdown', '.txt', '.csv', '.json']
+    const lower = file.name.toLowerCase()
+    if (!allowed.some((ext) => lower.endsWith(ext))) {
+      setError('仅支持 .md / .markdown / .txt / .csv / .json 文件。')
+      return
+    }
+    if (file.size > 2 * 1024 * 1024) {
+      setError('文件大小不能超过 2 MB。')
+      return
+    }
     setSelectedFile(file)
     setInputSource('file')
     setError('')
@@ -140,21 +217,17 @@ export function SmartImportPage() {
   const canStartParse = inputSource === 'file' ? Boolean(selectedFile) : Boolean(pasteContent.trim())
 
   async function handleCommit() {
-    setCommitting(true)
     try {
       const res = await commitSelected({
         defaultDeckId: mode === 'target' && targetDeckId ? targetDeckId : null,
         autoCreateDecks,
       })
       if (res) {
-        clearDraftInputs()
         const refreshed = await api.getDecks()
         setDecks(refreshed)
       }
     } catch (e: any) {
       setError(e.message ?? '入库失败')
-    } finally {
-      setCommitting(false)
     }
   }
 
@@ -282,7 +355,7 @@ export function SmartImportPage() {
 
       {/* Upload & Options Card */}
       <div className="dt-panel p-4 md:p-6 space-y-4 md:space-y-5">
-        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={() => setInputSource('file')}
@@ -293,7 +366,15 @@ export function SmartImportPage() {
             <Upload className="w-3.5 h-3.5" />
             上传文档
             {selectedFile && (
-              <span className="px-1.5 py-0.5 text-[10px] rounded bg-white/25">已选文件</span>
+              <span
+                className="px-1.5 py-0.5 text-[10px] rounded"
+                style={{
+                  backgroundColor: inputSource === 'file' ? 'rgba(0,0,0,0.18)' : 'var(--accent-soft)',
+                  color: inputSource === 'file' ? 'var(--accent-text)' : 'var(--accent)',
+                }}
+              >
+                已选文件
+              </span>
             )}
           </button>
           <button
@@ -306,7 +387,15 @@ export function SmartImportPage() {
             <FileText className="w-3.5 h-3.5" />
             粘贴文本
             {pasteContent.trim().length > 0 && (
-              <span className="px-1.5 py-0.5 text-[10px] rounded bg-white/25">已输入文本</span>
+              <span
+                className="px-1.5 py-0.5 text-[10px] rounded"
+                style={{
+                  backgroundColor: inputSource === 'paste' ? 'rgba(0,0,0,0.18)' : 'var(--accent-soft)',
+                  color: inputSource === 'paste' ? 'var(--accent-text)' : 'var(--accent)',
+                }}
+              >
+                已输入文本
+              </span>
             )}
           </button>
           <span className="text-[11px] ml-auto" style={{ color: 'var(--text-secondary)' }}>
@@ -448,7 +537,11 @@ export function SmartImportPage() {
 
             <div className="flex flex-wrap items-center gap-3">
               <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer">
-                <input type="checkbox" checked={autoCreateDecks} onChange={(e) => setAutoCreateDecks(e.target.checked)} />
+                <input
+                  type="checkbox"
+                  checked={autoCreateDecks}
+                  onChange={(e) => handleToggleAutoCreateDecks(e.target.checked)}
+                />
                 自动创建推荐卡组
               </label>
               <button
@@ -483,7 +576,13 @@ export function SmartImportPage() {
                     />
                     <select
                       value={card.moduleType}
-                      onChange={(e) => updateCard(card._key, { moduleType: e.target.value })}
+                      onChange={(e) => {
+                        const nextMod = e.target.value
+                        updateCard(card._key, {
+                          moduleType: nextMod,
+                          payload: convertPayloadForModule(nextMod, card.payload, card.title),
+                        })
+                      }}
                       className="dt-input px-2 py-1 text-xs"
                     >
                       {modules.map((m) => (

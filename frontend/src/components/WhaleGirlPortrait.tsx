@@ -1,3 +1,4 @@
+import { useId } from 'react'
 import type { CompanionMood } from '../context/CompanionContext'
 
 /**
@@ -5,6 +6,7 @@ import type { CompanionMood } from '../context/CompanionContext'
  * Renders cleanly with theme CSS variables so it adapts to all 5 themes.
  */
 export function WhaleGirlPortrait({ mood }: { mood: CompanionMood }) {
+  const toneId = useId()
   const isSleeping = mood === 'sleeping'
   const isCheering = mood === 'cheering'
   const isThinking = mood === 'thinking'
@@ -18,11 +20,11 @@ export function WhaleGirlPortrait({ mood }: { mood: CompanionMood }) {
     >
       {/* Subtle screentone backdrop arc */}
       <defs>
-        <pattern id="wg-tone" width="6" height="6" patternUnits="userSpaceOnUse">
+        <pattern id={toneId} width="6" height="6" patternUnits="userSpaceOnUse">
           <circle cx="2" cy="2" r="1" fill="var(--border-color)" opacity="0.1" />
         </pattern>
       </defs>
-      <rect x="0" y="0" width="260" height="280" fill="url(#wg-tone)" />
+      <rect x="0" y="0" width="260" height="280" fill={`url(#${toneId})`} />
 
       {/* Cheering sparkles */}
       {isCheering && (

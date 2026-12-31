@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using DTeacher.Core.Entities;
 using DTeacher.Core.Modules;
@@ -58,7 +59,50 @@ public static class SessionEndpoints
     private sealed class SessionRuntimeState
     {
         public bool UpdateFsrs { get; set; } = true;
-        public Dictionary<string, int> HintsUsed { get; } = new(StringComparer.Ordinal);
+        public ConcurrentDictionary<string, int> HintsUsed { get; } = new(StringComparer.Ordinal);
+    }
+
+    private static bool ParseUpdateFsrs(string? filterJson)
+    {
+        if (string.IsNullOrWhiteSpace(filterJson)) return true;
+        try
+        {
+            using var doc = JsonDocument.Parse(filterJson);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                doc.RootElement.TryGetProperty("updateFsrs", out var prop) &&
+                (prop.ValueKind == JsonValueKind.True || prop.ValueKind == JsonValueKind.False))
+            {
+                return prop.GetBoolean();
+            }
+        }
+        catch
+        {
+            // ignore
+        }
+        return true;
+    }
+
+    private static async Task<int> ReadGlobalDailyNewLimitAsync(DTeacherDbContext db, CancellationToken ct)
+    {
+        try
+        {
+            var setting = await db.AppSettings.AsNoTracking().FirstOrDefaultAsync(s => s.Key == "user_preferences", ct)
+                ?? await db.AppSettings.AsNoTracking().FirstOrDefaultAsync(s => s.Key == "preferences", ct);
+            if (setting is not null && !string.IsNullOrWhiteSpace(setting.ValueJson))
+            {
+                using var doc = JsonDocument.Parse(setting.ValueJson);
+                if (doc.RootElement.TryGetProperty("dailyNewLimit", out var prop) &&
+                    prop.TryGetInt32(out var val) && val > 0)
+                {
+                    return Math.Clamp(val, 1, 200);
+                }
+            }
+        }
+        catch
+        {
+            // fallback
+        }
+        return 20;
     }
 
     public static void MapSessionEndpoints(this RouteGroupBuilder api)
@@ -149,7 +193,7 @@ public static class SessionEndpoints
 
             var dailyNewLimit = !string.IsNullOrWhiteSpace(req.DeckId)
                 ? (items.FirstOrDefault()?.Deck?.DailyNewLimit ?? 20)
-                : 20;
+                : await ReadGlobalDailyNewLimitAsync(db, ct);
 
             var candidates = items.Select(i =>
             {
@@ -209,12 +253,33 @@ public static class SessionEndpoints
             FsrsScheduler scheduler,
             CancellationToken ct) =>
         {
-            var session = await db.StudySessions.AsNoTracking().FirstOrDefaultAsync(s => s.Id == id, ct);
+            var session = await db.StudySessions.FirstOrDefaultAsync(s => s.Id == id, ct);
             if (session is null) return Results.NotFound(new { error = "抽查会话不存在。" });
 
             var queue = JsonSerializer.Deserialize<List<string>>(session.QueueJson) ?? [];
-            if (session.CompletedCount >= queue.Count)
+            KnowledgeItem? item = null;
+            var skipped = false;
+            while (session.CompletedCount < queue.Count)
             {
+                var currentItemId = queue[session.CompletedCount];
+                item = await db.KnowledgeItems
+                    .AsNoTracking()
+                    .Include(i => i.MemoryState)
+                    .Include(i => i.Deck)
+                    .FirstOrDefaultAsync(i => i.Id == currentItemId, ct);
+
+                if (item is not null) break;
+                session.CompletedCount++;
+                skipped = true;
+            }
+
+            if (item is null || session.CompletedCount >= queue.Count)
+            {
+                if (skipped || !session.FinishedAt.HasValue)
+                {
+                    session.FinishedAt ??= DateTimeOffset.UtcNow;
+                    await db.SaveChangesAsync(ct);
+                }
                 return Results.Ok(new
                 {
                     done = true,
@@ -225,15 +290,8 @@ public static class SessionEndpoints
                 });
             }
 
-            var currentItemId = queue[session.CompletedCount];
-            var item = await db.KnowledgeItems
-                .AsNoTracking()
-                .Include(i => i.MemoryState)
-                .Include(i => i.Deck)
-                .FirstOrDefaultAsync(i => i.Id == currentItemId, ct);
-
-            if (item is null)
-                return Results.NotFound(new { error = "当前知识点已被删除。" });
+            if (skipped)
+                await db.SaveChangesAsync(ct);
 
             var module = registry.Get(item.ModuleType);
             var selectedQuiz = ResolveQuizType(module, session.Mode, quizType);
@@ -296,17 +354,19 @@ public static class SessionEndpoints
             var state = cache.GetOrCreate($"session:{id}", entry =>
             {
                 entry.AbsoluteExpirationRelativeToNow = TimeSpan.FromHours(12);
-                return new SessionRuntimeState();
+                return new SessionRuntimeState { UpdateFsrs = ParseUpdateFsrs(session.FilterJson) };
             })!;
 
-            var prev = state.HintsUsed.GetValueOrDefault(req.ItemId);
-            state.HintsUsed[req.ItemId] = Math.Max(prev, level);
+            var updatedCount = state.HintsUsed.AddOrUpdate(
+                req.ItemId,
+                level,
+                (_, prev) => Math.Max(prev, level));
 
             return Results.Ok(new
             {
                 level,
                 hint,
-                hintUsedCount = state.HintsUsed[req.ItemId]
+                hintUsedCount = updatedCount
             });
         });
 
@@ -380,6 +440,7 @@ public static class SessionEndpoints
             if (session is null)
             {
                 httpContext.Response.StatusCode = StatusCodes.Status404NotFound;
+                await httpContext.Response.WriteAsJsonAsync(new { error = "抽查会话不存在。" }, ct);
                 return;
             }
 
@@ -387,6 +448,7 @@ public static class SessionEndpoints
             if (item is null)
             {
                 httpContext.Response.StatusCode = StatusCodes.Status404NotFound;
+                await httpContext.Response.WriteAsJsonAsync(new { error = "知识点不存在。" }, ct);
                 return;
             }
 
@@ -446,9 +508,12 @@ public static class SessionEndpoints
             var module = registry.Get(item.ModuleType);
             var selectedQuiz = ResolveQuizType(module, session.Mode, req.QuizType);
 
-            var updateFsrs = true;
-            if (cache.TryGetValue<SessionRuntimeState>($"session:{id}", out var rt) && rt is not null)
-                updateFsrs = rt.UpdateFsrs;
+            var updateFsrs = ParseUpdateFsrs(session.FilterJson);
+            var queueSnapshot = JsonSerializer.Deserialize<List<string>>(session.QueueJson) ?? [];
+            if (session.CompletedCount >= queueSnapshot.Count)
+            {
+                return Results.Conflict(new { error = "本轮抽查已完成，请勿重复提交评级。" });
+            }
 
             // Update FSRS memory state when enabled
             var currentSnapshot = item.MemoryState is not null

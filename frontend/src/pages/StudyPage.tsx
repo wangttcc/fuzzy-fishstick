@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { useNavigate, useParams } from 'react-router-dom'
+import { useLocation, useNavigate, useParams } from 'react-router-dom'
 import {
   ArrowLeft,
   Lightbulb,
@@ -15,11 +15,19 @@ import {
   ChevronUp,
   Eye,
 } from 'lucide-react'
-import { api, streamFollowup } from '../api/client'
+import { api } from '../api/client'
 import type { AnswerResponse, ChatMessage, SessionNextResponse } from '../types'
 import { getModuleView } from '../modules/registry'
 import { WhaleProgressBar } from '../components/WhaleProgressBar'
+import { MarkdownContent } from '../components/MarkdownContent'
 import { useCompanion } from '../context/CompanionContext'
+import { useStudyRuntime } from '../context/StudyRuntimeContext'
+import {
+  getActiveStudySessionId,
+  getStudyReturnTarget,
+  saveStudyReturnTarget,
+  setActiveStudySessionId,
+} from '../utils/studyNav'
 
 const QUIZ_TYPE_LABELS: Record<string, string> = {
   OpenQa: '问答判分',
@@ -51,10 +59,39 @@ interface StudyDraft {
   followupInput: string
   followupHistory: ChatMessage[]
   useReasoner: boolean
+  elapsedMs?: number
+  updatedAt?: number
 }
 
+const DRAFT_PREFIX = 'dteacher_study_draft:'
+const MAX_STUDY_DRAFTS = 5
+
 function getStudyDraftKey(sessionId: string): string {
-  return `dteacher_study_draft:${sessionId}`
+  return `${DRAFT_PREFIX}${sessionId}`
+}
+
+function pruneStudyDrafts(): void {
+  try {
+    const entries: { key: string; updatedAt: number }[] = []
+    for (let i = 0; i < sessionStorage.length; i++) {
+      const k = sessionStorage.key(i)
+      if (!k || !k.startsWith(DRAFT_PREFIX)) continue
+      try {
+        const parsed = JSON.parse(sessionStorage.getItem(k) || '{}')
+        entries.push({ key: k, updatedAt: typeof parsed?.updatedAt === 'number' ? parsed.updatedAt : 0 })
+      } catch {
+        entries.push({ key: k, updatedAt: 0 })
+      }
+    }
+    if (entries.length > MAX_STUDY_DRAFTS) {
+      entries.sort((a, b) => a.updatedAt - b.updatedAt)
+      for (const e of entries.slice(0, entries.length - MAX_STUDY_DRAFTS)) {
+        sessionStorage.removeItem(e.key)
+      }
+    }
+  } catch {
+    // ignore
+  }
 }
 
 function readStudyDraft(sessionId: string): StudyDraft | null {
@@ -79,6 +116,7 @@ function readStudyDraft(sessionId: string): StudyDraft | null {
       followupInput: typeof parsed.followupInput === 'string' ? parsed.followupInput : '',
       followupHistory: Array.isArray(parsed.followupHistory) ? parsed.followupHistory : [],
       useReasoner: Boolean(parsed.useReasoner),
+      elapsedMs: typeof parsed.elapsedMs === 'number' ? parsed.elapsedMs : 0,
     }
   } catch {
     return null
@@ -87,7 +125,8 @@ function readStudyDraft(sessionId: string): StudyDraft | null {
 
 function writeStudyDraft(sessionId: string, draft: StudyDraft): void {
   try {
-    sessionStorage.setItem(getStudyDraftKey(sessionId), JSON.stringify(draft))
+    sessionStorage.setItem(getStudyDraftKey(sessionId), JSON.stringify({ ...draft, updatedAt: Date.now() }))
+    pruneStudyDrafts()
   } catch {
     // ignore storage quota/privacy errors
   }
@@ -104,7 +143,10 @@ function clearStudyDraft(sessionId: string): void {
 export function StudyPage() {
   const { sessionId } = useParams<{ sessionId: string }>()
   const navigate = useNavigate()
+  const location = useLocation()
   const { triggerCorrect, triggerWrong, incrementTodayCompleted } = useCompanion()
+  const { getItemRuntime, clearItemRuntime, runSubmitAnswer, runFollowup } = useStudyRuntime()
+  const returnTarget = getStudyReturnTarget(sessionId, location.state)
 
   const [data, setData] = useState<SessionNextResponse | null>(null)
   const [answer, setAnswer] = useState('')
@@ -114,7 +156,9 @@ export function StudyPage() {
   const [revealedRef, setRevealedRef] = useState<Record<string, any> | null>(null)
   const [revealedSuggested, setRevealedSuggested] = useState<number>(3)
   const [showRef, setShowRef] = useState(false)
+  const [showDraftInReveal, setShowDraftInReveal] = useState(false)
   const [submitting, setSubmitting] = useState(false)
+  const [loadingHint, setLoadingHint] = useState(false)
   const [switchingQuizType, setSwitchingQuizType] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
@@ -125,13 +169,49 @@ export function StudyPage() {
   const [followupHistory, setFollowupHistory] = useState<ChatMessage[]>([])
   const [streaming, setStreaming] = useState(false)
   const [useReasoner, setUseReasoner] = useState(false)
-  const streamAbortRef = useRef<AbortController | null>(null)
   const requestSeqRef = useRef(0)
+  const followupBottomRef = useRef<HTMLDivElement | null>(null)
 
   // Voice dictation
   const [listening, setListening] = useState(false)
   const recognitionRef = useRef<any>(null)
   const startTimeRef = useRef<number>(Date.now())
+  const baseElapsedRef = useRef<number>(0)
+
+  const currentItemId = data?.item?.id ?? ''
+  const itemRuntime = sessionId && currentItemId ? getItemRuntime(sessionId, currentItemId) : null
+
+  // Sync live results from StudyRuntimeContext when returning from another page
+  useEffect(() => {
+    if (!itemRuntime || !currentItemId) return
+    if (itemRuntime.submitting) {
+      setSubmitting(true)
+    } else if (itemRuntime.evalRes && !evalRes) {
+      setEvalRes(itemRuntime.evalRes)
+      setSubmitting(false)
+      if (itemRuntime.evalRes.evaluation.isSelfEvalFallback) {
+        setShowRef(true)
+      }
+    } else if (itemRuntime.submitError && submitting) {
+      setError(itemRuntime.submitError)
+      setSubmitting(false)
+    }
+
+    if (itemRuntime.followupHistory.length > 0) {
+      setFollowupHistory(itemRuntime.followupHistory)
+      setFollowupOpen(true)
+    }
+    setStreaming(itemRuntime.followupStreaming)
+    if (itemRuntime.followupError) {
+      setError(itemRuntime.followupError)
+    }
+  }, [itemRuntime, currentItemId])
+
+  useEffect(() => {
+    if (followupOpen && followupHistory.length > 0) {
+      followupBottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+    }
+  }, [followupOpen, followupHistory])
 
   function stopVoice() {
     const rec = recognitionRef.current
@@ -147,8 +227,6 @@ export function StudyPage() {
   }
 
   function resetQuestionState() {
-    streamAbortRef.current?.abort()
-    streamAbortRef.current = null
     stopVoice()
     setAnswer('')
     setHints([])
@@ -157,10 +235,12 @@ export function StudyPage() {
     setRevealedRef(null)
     setRevealedSuggested(3)
     setShowRef(false)
+    setShowDraftInReveal(false)
     setFollowupHistory([])
     setFollowupOpen(false)
     setFollowupInput('')
     setStreaming(false)
+    baseElapsedRef.current = 0
     startTimeRef.current = Date.now()
   }
 
@@ -181,25 +261,17 @@ export function StudyPage() {
 
       if (next.done) {
         clearStudyDraft(sessionId)
-        try {
-          sessionStorage.removeItem('dteacher_last_session_id')
-        } catch {
-          // ignore
+        if (getActiveStudySessionId() === sessionId) {
+          setActiveStudySessionId(null)
         }
         resetQuestionState()
         setData(next)
         return
       }
 
-      try {
-        sessionStorage.setItem('dteacher_last_session_id', sessionId)
-      } catch {
-        // ignore
-      }
+      setActiveStudySessionId(sessionId)
 
       if (savedDraft && next.item && savedDraft.itemId === next.item.id) {
-        streamAbortRef.current?.abort()
-        streamAbortRef.current = null
         stopVoice()
         setAnswer(savedDraft.answer)
         setHints(savedDraft.hints)
@@ -213,6 +285,7 @@ export function StudyPage() {
         setFollowupHistory(savedDraft.followupHistory)
         setUseReasoner(savedDraft.useReasoner)
         setStreaming(false)
+        baseElapsedRef.current = savedDraft.elapsedMs ?? 0
         startTimeRef.current = Date.now()
         setData(next)
         return
@@ -222,7 +295,22 @@ export function StudyPage() {
       setData(next)
     } catch (e: any) {
       if (seq !== requestSeqRef.current) return
+      if (getActiveStudySessionId() === sessionId) {
+        setActiveStudySessionId(null)
+      }
       setError(e.message ?? '加载题目失败')
+    }
+  }
+
+  async function handleStartFreshSession() {
+    try {
+      setError('')
+      const res = await api.createSession({ mode: 'Daily' })
+      saveStudyReturnTarget(res.id, returnTarget)
+      setActiveStudySessionId(res.id)
+      navigate(`/study/${res.id}`, { replace: true, state: returnTarget })
+    } catch (e: any) {
+      setError(e?.message ?? '无法创建新会话')
     }
   }
 
@@ -238,6 +326,7 @@ export function StudyPage() {
     ) {
       return
     }
+    stopVoice()
     const seq = ++requestSeqRef.current
     const currentItemId = data.item.id
     try {
@@ -247,7 +336,6 @@ export function StudyPage() {
       if (seq !== requestSeqRef.current) return
 
       if (!next.done && next.item?.id === currentItemId) {
-        // Keep answer, hints, hintUsedCount, startTimeRef, and followupInput intact
         setData(next)
       } else {
         if (next.done) clearStudyDraft(sessionId)
@@ -268,13 +356,12 @@ export function StudyPage() {
     loadNext({ restoreDraft: true })
     return () => {
       requestSeqRef.current++
-      streamAbortRef.current?.abort()
       stopVoice()
     }
   }, [sessionId])
 
   useEffect(() => {
-    if (!sessionId || !data || data.done || !data.item || streaming) return
+    if (!sessionId || !data || data.done || !data.item) return
     writeStudyDraft(sessionId, {
       itemId: data.item.id,
       activeQuizType: data.item.activeQuizType,
@@ -289,11 +376,11 @@ export function StudyPage() {
       followupInput,
       followupHistory,
       useReasoner,
+      elapsedMs: baseElapsedRef.current + (Date.now() - startTimeRef.current),
     })
   }, [
     sessionId,
     data,
-    streaming,
     answer,
     hints,
     hintUsedCount,
@@ -315,9 +402,11 @@ export function StudyPage() {
 
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
-      if (submitting || !data?.item) return
-      const tag = (e.target as HTMLElement)?.tagName
-      if (tag === 'INPUT' || tag === 'TEXTAREA') return
+      if (submitting || streaming || !data?.item) return
+      if (e.ctrlKey || e.metaKey || e.altKey) return
+      const el = e.target as HTMLElement | null
+      const tag = el?.tagName
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON' || el?.isContentEditable) return
       const isRevealed = Boolean(evalRes || revealedRef)
       if (!isRevealed && data.item.activeQuizType === 'Flashcard' && e.code === 'Space') {
         e.preventDefault()
@@ -331,28 +420,32 @@ export function StudyPage() {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [evalRes, revealedRef, submitting, data, answer, hintUsedCount, followupHistory])
+  }, [evalRes, revealedRef, submitting, streaming, data, answer, hintUsedCount, followupHistory])
 
   async function handleHint() {
-    if (!sessionId || !data?.item) return
+    if (!sessionId || !data?.item || loadingHint || hints.length >= 3) return
     const nextLevel = Math.min(3, hints.length + 1)
     try {
+      setLoadingHint(true)
       const res = await api.requestHint(sessionId, data.item.id, nextLevel)
       setHints((prev) => [...prev, res.hint])
       setHintUsedCount(res.hintUsedCount)
       triggerWrong(res.hint)
     } catch (e: any) {
       setError(e.message ?? '获取提示失败')
+    } finally {
+      setLoadingHint(false)
     }
   }
 
   async function handleSubmit() {
-    if (!sessionId || !data?.item) return
+    if (!sessionId || !data?.item || submitting) return
+    stopVoice()
     try {
       setSubmitting(true)
       setError('')
-      const durationMs = Date.now() - startTimeRef.current
-      const res = await api.submitAnswer(sessionId, {
+      const durationMs = baseElapsedRef.current + (Date.now() - startTimeRef.current)
+      const res = await runSubmitAnswer(sessionId, {
         itemId: data.item.id,
         quizType: data.item.activeQuizType,
         answer,
@@ -376,6 +469,7 @@ export function StudyPage() {
 
   async function handleReveal(defaultSuggested: number) {
     if (!sessionId || !data?.item || submitting) return
+    stopVoice()
     try {
       setSubmitting(true)
       setError('')
@@ -392,11 +486,13 @@ export function StudyPage() {
 
   async function handleRate(finalRating: number) {
     if (!sessionId || !data?.item || submitting) return
+    stopVoice()
+    const itemId = data.item.id
     try {
       setSubmitting(true)
-      const durationMs = Date.now() - startTimeRef.current
+      const durationMs = baseElapsedRef.current + (Date.now() - startTimeRef.current)
       const res = await api.confirmRating(sessionId, {
-        itemId: data.item.id,
+        itemId,
         quizType: data.item.activeQuizType,
         promptSnapshot: JSON.stringify(data.quiz ?? {}),
         userAnswer: answer,
@@ -414,8 +510,11 @@ export function StudyPage() {
       if (res.requeued) {
         setNotice('已加入本轮末尾再巩固一次')
       }
+      clearItemRuntime(sessionId, itemId)
       clearStudyDraft(sessionId)
-      incrementTodayCompleted()
+      if (!res.requeued) {
+        incrementTodayCompleted()
+      }
       await loadNext({ restoreDraft: false })
     } catch (e: any) {
       setError(e.message ?? '保存评级失败')
@@ -441,49 +540,14 @@ export function StudyPage() {
       isSelfEvalFallback: true,
     }
 
-    const prevHistory = followupHistory
-    setFollowupHistory([...prevHistory, { role: 'user', content: msg }, { role: 'assistant', content: '' }])
-    setStreaming(true)
-
-    const ac = new AbortController()
-    streamAbortRef.current = ac
-    let receivedDelta = false
-
-    try {
-      await streamFollowup(
-        sessionId,
-        {
-          itemId: data.item.id,
-          userAnswer: answer,
-          evaluation: evalForFollowup,
-          history: prevHistory,
-          message: msg,
-          useReasoner,
-        },
-        (delta) => {
-          receivedDelta = true
-          setFollowupHistory((cur) => {
-            const copy = [...cur]
-            const last = copy[copy.length - 1]
-            if (last && last.role === 'assistant') {
-              copy[copy.length - 1] = { ...last, content: last.content + delta }
-            }
-            return copy
-          })
-        },
-        ac.signal
-      )
-    } catch (e: any) {
-      if (e.name !== 'AbortError') {
-        if (!receivedDelta) {
-          setFollowupHistory(prevHistory)
-          setFollowupInput((cur) => (cur.trim() ? cur : msg))
-        }
-        setError(e.message ?? '追问失败')
-      }
-    } finally {
-      setStreaming(false)
-    }
+    await runFollowup(sessionId, {
+      itemId: data.item.id,
+      userAnswer: answer,
+      evaluation: evalForFollowup,
+      history: followupHistory,
+      message: msg,
+      useReasoner,
+    })
   }
 
   function toggleVoice() {
@@ -496,33 +560,72 @@ export function StudyPage() {
       stopVoice()
       return
     }
-    const rec = new SR()
-    recognitionRef.current = rec
-    rec.lang = data?.item?.moduleType === 'vocab' ? 'en-US' : 'zh-CN'
-    rec.interimResults = false
-    rec.onresult = (ev: any) => {
-      if (recognitionRef.current !== rec) return
-      const text = ev.results?.[0]?.[0]?.transcript ?? ''
-      if (text) setAnswer((prev) => (prev ? `${prev} ${text}` : text))
-    }
-    rec.onend = () => {
-      if (recognitionRef.current !== rec) return
+    try {
+      const rec = new SR()
+      recognitionRef.current = rec
+      rec.lang = data?.item?.moduleType === 'vocab' ? 'en-US' : 'zh-CN'
+      rec.interimResults = false
+      rec.onresult = (ev: any) => {
+        if (recognitionRef.current !== rec) return
+        const text = ev.results?.[0]?.[0]?.transcript ?? ''
+        if (text) setAnswer((prev) => (prev ? `${prev} ${text}` : text))
+      }
+      rec.onend = () => {
+        if (recognitionRef.current !== rec) return
+        recognitionRef.current = null
+        setListening(false)
+      }
+      rec.onerror = (ev: any) => {
+        if (recognitionRef.current !== rec) return
+        recognitionRef.current = null
+        setListening(false)
+        const code = ev?.error
+        if (code === 'not-allowed' || code === 'service-not-allowed') {
+          setError('未获得麦克风权限，请在浏览器设置中允许录音。')
+        } else if (code === 'no-speech') {
+          setNotice('未检测到语音输入，请重试。')
+        } else {
+          setError('语音识别出错，请重试或改用键盘输入。')
+        }
+      }
+      setListening(true)
+      rec.start()
+    } catch {
       recognitionRef.current = null
       setListening(false)
+      setError('无法启动语音识别，请检查麦克风设备或权限。')
     }
-    rec.onerror = () => {
-      if (recognitionRef.current !== rec) return
-      recognitionRef.current = null
-      setListening(false)
-    }
-    setListening(true)
-    rec.start()
   }
 
   if (!data) {
+    if (error) {
+      return (
+        <div className="max-w-lg mx-auto py-12 text-center space-y-4 dt-panel p-6">
+          <div className="text-sm font-semibold" style={{ color: 'var(--danger)' }}>
+            {error}
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => navigate(returnTarget.returnTo)}
+              className="dt-btn-secondary px-4 py-2 text-xs md:text-sm"
+            >
+              {returnTarget.returnLabel}
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleStartFreshSession()}
+              className="dt-btn-primary px-4 py-2 text-xs md:text-sm"
+            >
+              开启新抽查
+            </button>
+          </div>
+        </div>
+      )
+    }
     return (
-      <div className="py-16 text-center text-sm" style={{ color: 'var(--text-secondary)' }}>
-        {error || '正在加载抽查题目...'}
+      <div className="py-16 text-center text-sm" style={{ color: 'var(--text-muted-on-app)' }}>
+        正在加载抽查题目...
       </div>
     )
   }
@@ -545,13 +648,24 @@ export function StudyPage() {
         <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
           已完成 <b style={{ color: 'var(--text-primary)' }}>{data.completedCount}</b> / {data.totalCount} 道知识点，FSRS 复习计划已更新。
         </p>
-        <button
-          type="button"
-          onClick={() => navigate('/')}
-          className="dt-btn-primary px-5 py-2.5 text-sm"
-        >
-          返回仪表盘
-        </button>
+        <div className="flex flex-wrap items-center justify-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => navigate(returnTarget.returnTo)}
+            className="dt-btn-primary px-5 py-2.5 text-sm"
+          >
+            {returnTarget.returnLabel}
+          </button>
+          {returnTarget.returnTo !== '/' && (
+            <button
+              type="button"
+              onClick={() => navigate('/')}
+              className="dt-btn-secondary px-5 py-2.5 text-sm"
+            >
+              返回学习计划
+            </button>
+          )}
+        </div>
       </div>
     )
   }
@@ -568,7 +682,8 @@ export function StudyPage() {
       <div className="dt-panel p-3.5 md:p-4 flex items-center gap-3 md:gap-4">
         <button
           type="button"
-          onClick={() => navigate('/')}
+          onClick={() => navigate(returnTarget.returnTo)}
+          title={returnTarget.returnLabel}
           className="dt-btn-secondary inline-flex items-center gap-1 px-2.5 py-1.5 text-xs shrink-0"
         >
           <ArrowLeft className="w-3.5 h-3.5" />
@@ -698,7 +813,11 @@ export function StudyPage() {
               value={answer}
               onChange={(e) => setAnswer(e.target.value)}
               onKeyDown={(e) => {
-                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') handleSubmit()
+                if (e.nativeEvent.isComposing) return
+                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                  e.preventDefault()
+                  void handleSubmit()
+                }
               }}
               rows={item.moduleType === 'vocab' && item.activeQuizType === 'Spell' ? 2 : 4}
               placeholder={
@@ -787,9 +906,9 @@ export function StudyPage() {
                 </span>
               </div>
 
-              <p className="text-sm leading-relaxed whitespace-pre-wrap" style={{ color: 'var(--text-primary)' }}>
-                {evalRes.evaluation.feedback}
-              </p>
+              <div className="text-sm leading-relaxed">
+                <MarkdownContent content={evalRes.evaluation.feedback} />
+              </div>
 
               <div className="grid sm:grid-cols-2 gap-3 text-sm">
                 {evalRes.evaluation.matchedPoints.length > 0 && (
@@ -858,8 +977,28 @@ export function StudyPage() {
               </div>
             </>
           ) : (
-            <div className="p-4 dt-panel-alt">
-              <ReferenceView payload={activeReferencePayload} />
+            <div className="space-y-3">
+              {answer.trim() && (
+                <div className="dt-panel-alt p-3 text-xs space-y-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setShowDraftInReveal((v) => !v)}
+                    className="inline-flex items-center gap-1 font-bold cursor-pointer"
+                    style={{ color: 'var(--text-secondary)' }}
+                  >
+                    {showDraftInReveal ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                    我的作答草稿（对照自评）
+                  </button>
+                  {showDraftInReveal && (
+                    <div className="whitespace-pre-wrap leading-relaxed" style={{ color: 'var(--text-primary)' }}>
+                      {answer}
+                    </div>
+                  )}
+                </div>
+              )}
+              <div className="p-4 dt-panel-alt">
+                <ReferenceView payload={activeReferencePayload} />
+              </div>
             </div>
           )}
 
@@ -894,7 +1033,7 @@ export function StudyPage() {
                     {followupHistory.map((m, idx) => (
                       <div
                         key={idx}
-                        className={`text-xs leading-relaxed p-2.5 whitespace-pre-wrap ${m.role === 'user' ? 'ml-6' : 'mr-6'}`}
+                        className={`text-xs leading-relaxed p-2.5 ${m.role === 'user' ? 'ml-6 whitespace-pre-wrap' : 'mr-6'}`}
                         style={{
                           backgroundColor: m.role === 'user' ? 'var(--accent)' : 'var(--bg-surface)',
                           color: m.role === 'user' ? 'var(--accent-text)' : 'var(--text-primary)',
@@ -902,9 +1041,18 @@ export function StudyPage() {
                           borderRadius: 'var(--radius-btn)',
                         }}
                       >
-                        {m.content || (streaming ? '思考中...' : '')}
+                        {m.role === 'assistant' ? (
+                          m.content ? (
+                            <MarkdownContent content={m.content} />
+                          ) : (
+                            streaming ? '思考中...' : ''
+                          )
+                        ) : (
+                          m.content
+                        )}
                       </div>
                     ))}
+                    <div ref={followupBottomRef} />
                   </div>
                 )}
                 <div className="flex gap-2">
@@ -913,7 +1061,8 @@ export function StudyPage() {
                     value={followupInput}
                     onChange={(e) => setFollowupInput(e.target.value)}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter') handleFollowup()
+                      if (e.nativeEvent.isComposing) return
+                      if (e.key === 'Enter') void handleFollowup()
                     }}
                     placeholder="例如：那在高并发下这里会出现什么问题？"
                     className="dt-input flex-1 min-w-0 px-3 py-2 text-xs"

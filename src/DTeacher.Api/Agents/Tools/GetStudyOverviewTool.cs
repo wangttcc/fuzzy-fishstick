@@ -1,4 +1,5 @@
 using System.Text.Json;
+using DTeacher.Api.Endpoints;
 using DTeacher.Core.Agents;
 using DTeacher.Core.Entities;
 using DTeacher.Core.Services;
@@ -104,6 +105,40 @@ public sealed class GetStudyOverviewTool(DTeacherDbContext db) : IAgentTool
             };
         }).ToList();
 
+        var plan = await PlanEndpoints.LoadPlanAsync(db, ct);
+        object? studyPlanSummary = null;
+        if (plan.Enabled)
+        {
+            var todayDate = DateOnly.FromDateTime(todayLocal);
+            var summary = StudyPlanHelper.BuildTodaySummary(plan, todayDate);
+            var todayDay = plan.WeeklySchedule.FirstOrDefault(d => d.DayOfWeek == summary.DayOfWeek);
+            var completedSet = plan.CompletedTaskKeys.ToHashSet(StringComparer.Ordinal);
+            var todayTasks = (todayDay?.Tasks ?? []).Select(t => new
+            {
+                t.Id,
+                t.Title,
+                t.TimeSlot,
+                t.DurationMinutes,
+                t.DeckId,
+                t.Mode,
+                t.TargetCount,
+                completed = completedSet.Contains($"{summary.Date}:{t.Id}")
+            }).ToList();
+
+            studyPlanSummary = new
+            {
+                plan.PlanName,
+                plan.GoalTitle,
+                plan.TargetDate,
+                summary.CountdownDays,
+                summary.IsRestDay,
+                summary.EffectiveTargetCount,
+                summary.TotalTasksCount,
+                summary.CompletedTasksCount,
+                todayTasks
+            };
+        }
+
         var output = JsonSerializer.Serialize(new
         {
             dueToday,
@@ -114,7 +149,8 @@ public sealed class GetStudyOverviewTool(DTeacherDbContext db) : IAgentTool
             completedToday,
             streakDays = streak,
             weakTags,
-            decks = deckStats
+            decks = deckStats,
+            studyPlan = studyPlanSummary
         });
 
         return new AgentToolExecutionResult(output);

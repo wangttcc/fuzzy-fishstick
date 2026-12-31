@@ -302,16 +302,18 @@ public sealed class VocabModule : ILearningModule
         var word = string.IsNullOrWhiteSpace(p.Word) ? title.Trim() : p.Word.Trim();
         var clamped = Math.Clamp(level, 1, 3);
 
-        var hint = clamped switch
-        {
-            1 => $"词性：{p.Pos}，字母长度：{word.Length}" +
-                 (string.IsNullOrWhiteSpace(p.RootsAffixes) ? "" : $"｜词根词缀：{p.RootsAffixes}"),
-            2 => word.Length <= 2
-                ? $"首字母：{word[0]}"
-                : $"拼写骨架：{word[0]}{new string('_', Math.Max(1, word.Length - 2))}{word[^1]}",
-            _ => BuildPartialReveal(word) +
-                 (string.IsNullOrWhiteSpace(p.Mnemonic) ? "" : $"｜助记：{p.Mnemonic}")
-        };
+        var hint = string.IsNullOrEmpty(word)
+            ? $"词性：{p.Pos}" + (string.IsNullOrWhiteSpace(p.RootsAffixes) ? "" : $"｜词根词缀：{p.RootsAffixes}")
+            : clamped switch
+            {
+                1 => $"词性：{p.Pos}，字母长度：{word.Length}" +
+                     (string.IsNullOrWhiteSpace(p.RootsAffixes) ? "" : $"｜词根词缀：{p.RootsAffixes}"),
+                2 => word.Length <= 2
+                    ? $"首字母：{word[0]}"
+                    : $"拼写骨架：{word[0]}{new string('_', Math.Max(1, word.Length - 2))}{word[^1]}",
+                _ => BuildPartialReveal(word) +
+                     (string.IsNullOrWhiteSpace(p.Mnemonic) ? "" : $"｜助记：{p.Mnemonic}")
+            };
 
         return Task.FromResult(hint);
     }
@@ -333,6 +335,7 @@ public sealed class VocabModule : ILearningModule
 
     private static string BuildPartialReveal(string word)
     {
+        if (string.IsNullOrEmpty(word)) return "半答案提示：____";
         if (word.Length <= 3) return $"半答案提示：{word[0]}__";
         var keep = Math.Max(2, (int)Math.Ceiling(word.Length * 0.5));
         return $"半答案提示：{word[..keep]}{new string('_', word.Length - keep)}";

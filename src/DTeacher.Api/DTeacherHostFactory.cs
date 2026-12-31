@@ -149,6 +149,7 @@ public static class DTeacherHostFactory
         api.MapImportEndpoints();
         api.MapSessionEndpoints();
         api.MapStatsEndpoints();
+        api.MapPlanEndpoints();
         api.MapExportEndpoints();
         api.MapAgentEndpoints();
 

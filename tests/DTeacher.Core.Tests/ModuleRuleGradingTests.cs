@@ -176,4 +176,37 @@ public sealed class ModuleRuleGradingTests
         var oldGenericParsed = JsonSerializer.Deserialize<GenericPayload>(oldGeneric, jsonOpts)!;
         Assert.Equal(string.Empty, oldGenericParsed.Mnemonic);
     }
+
+    [Fact]
+    public async Task VocabModule_BuildHint_EmptyWordAndTitle_DoesNotThrow()
+    {
+        var module = new VocabModule();
+        var emptyPayload = JsonSerializer.Serialize(new VocabPayload
+        {
+            Word = "",
+            MeaningZh = "测试",
+            Pos = "n."
+        });
+
+        for (var level = 1; level <= 3; level++)
+        {
+            var hint = await module.BuildHintAsync("", emptyPayload, level, _offlineAi);
+            Assert.False(string.IsNullOrWhiteSpace(hint));
+        }
+    }
+
+    [Fact]
+    public void ModuleJson_Serialize_KeepsChineseUnescaped()
+    {
+        var payload = new RubricQaPayload
+        {
+            Question = "大对象堆是什么？",
+            AnswerSummary = "弱分代假设与>=85KB大对象直接进入LOH"
+        };
+
+        var json = ModuleJson.Serialize(payload);
+        Assert.Contains("大对象堆是什么？", json);
+        Assert.Contains("弱分代假设", json);
+        Assert.DoesNotContain("\\u", json);
+    }
 }

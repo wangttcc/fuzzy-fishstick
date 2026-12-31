@@ -1,42 +1,59 @@
+import { useState } from 'react'
 import type { HeatmapPoint } from '../types'
 
-function cellStyle(count: number): { backgroundColor: string; opacity: number } {
-  if (count <= 0) return { backgroundColor: 'var(--bg-surface-alt)', opacity: 1 }
-  if (count <= 3) return { backgroundColor: 'var(--accent)', opacity: 0.35 }
-  if (count <= 8) return { backgroundColor: 'var(--accent)', opacity: 0.65 }
-  return { backgroundColor: 'var(--accent)', opacity: 1 }
+const LEVELS = [
+  'var(--bg-surface-alt)',
+  'var(--accent-soft)',
+  'color-mix(in srgb, var(--accent) 45%, var(--bg-surface))',
+  'color-mix(in srgb, var(--accent) 75%, var(--bg-surface))',
+  'var(--accent)',
+]
+
+function levelOf(count: number): number {
+  if (count <= 0) return 0
+  if (count <= 3) return 1
+  if (count <= 8) return 2
+  if (count <= 15) return 3
+  return 4
 }
 
 export function Heatmap({ data }: { data: HeatmapPoint[] }) {
+  const [selected, setSelected] = useState<HeatmapPoint | null>(null)
+
   return (
-    <div className="space-y-2.5">
-      <div className="grid grid-cols-15 sm:grid-cols-18 md:grid-cols-30 gap-1.5">
-        {data.map((pt) => (
-          <div
-            key={pt.date}
-            title={`${pt.date}：复习 ${pt.count} 次`}
-            className="aspect-square transition hover:scale-110"
-            style={{
-              ...cellStyle(pt.count),
-              border: '1px solid var(--border-color)',
-              borderRadius: '2px',
-            }}
-          />
-        ))}
+    <div className="space-y-3">
+      <div className="flex flex-wrap gap-1.5">
+        {data.map((pt) => {
+          const isSelected = selected?.date === pt.date
+          return (
+            <button
+              key={pt.date}
+              type="button"
+              onClick={() => setSelected(isSelected ? null : pt)}
+              title={`${pt.date}：复习 ${pt.count} 次`}
+              aria-label={`${pt.date} 复习 ${pt.count} 次`}
+              className={`w-3.5 h-3.5 rounded-[3px] cursor-pointer transition hover:scale-125 ${
+                isSelected ? 'ring-2 ring-offset-1' : ''
+              }`}
+              style={{
+                backgroundColor: LEVELS[levelOf(pt.count)],
+                border: '1px solid var(--border-color)',
+              }}
+            />
+          )
+        })}
       </div>
-      <div className="flex items-center justify-between text-xs" style={{ color: 'var(--text-secondary)' }}>
-        <span>近 90 天复习活跃度</span>
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs" style={{ color: 'var(--text-secondary)' }}>
+        <span>
+          {selected ? `${selected.date}：复习 ${selected.count} 次` : '近 90 天复习活跃度（点击方块查看）'}
+        </span>
         <div className="flex items-center gap-1">
           <span>少</span>
-          {[0, 2, 5, 10].map((c) => (
+          {LEVELS.map((bg, i) => (
             <span
-              key={c}
-              className="w-2.5 h-2.5 inline-block"
-              style={{
-                ...cellStyle(c),
-                border: '1px solid var(--border-color)',
-                borderRadius: '2px',
-              }}
+              key={i}
+              className="w-3 h-3 rounded-[2px]"
+              style={{ backgroundColor: bg, border: '1px solid var(--border-color)' }}
             />
           ))}
           <span>多</span>

@@ -1,4 +1,5 @@
 import { Volume2 } from 'lucide-react'
+import { ClozeToken } from '../components/MarkdownContent'
 import type { ModuleQuizViewProps, ModuleReferenceViewProps } from './registry'
 
 function speak(text: string) {
@@ -12,10 +13,10 @@ function speak(text: string) {
 
 export function VocabQuizView({ quiz, activeQuizType }: ModuleQuizViewProps) {
   return (
-    <div className="space-y-3">
+    <div className="space-y-3 min-w-0">
       {activeQuizType === 'Spell' && (
         <div className="space-y-3">
-          <div className="text-2xl font-bold" style={{ color: 'var(--text-primary)' }}>
+          <div className="text-2xl font-bold break-words" style={{ color: 'var(--text-primary)' }}>
             {quiz.meaningZh}
           </div>
           <div className="flex flex-wrap items-center gap-2 text-sm" style={{ color: 'var(--text-secondary)' }}>
@@ -36,7 +37,7 @@ export function VocabQuizView({ quiz, activeQuizType }: ModuleQuizViewProps) {
           </div>
           {Array.isArray(quiz.maskedExamples) && quiz.maskedExamples.length > 0 && (
             <div
-              className="p-3.5 rounded-xl italic text-sm"
+              className="p-3.5 rounded-xl italic text-sm break-words"
               style={{
                 backgroundColor: 'var(--bg-surface-alt)',
                 border: '1px solid var(--border-color)',
@@ -51,8 +52,8 @@ export function VocabQuizView({ quiz, activeQuizType }: ModuleQuizViewProps) {
 
       {activeQuizType === 'Flashcard' && (
         <div className="space-y-3">
-          <div className="flex items-center gap-3">
-            <span className="text-3xl font-bold tracking-tight" style={{ color: 'var(--text-primary)' }}>
+          <div className="flex items-center gap-3 min-w-0">
+            <span className="text-3xl font-bold tracking-tight break-words" style={{ color: 'var(--text-primary)' }}>
               {quiz.word}
             </span>
             <button
@@ -61,9 +62,10 @@ export function VocabQuizView({ quiz, activeQuizType }: ModuleQuizViewProps) {
                 e.stopPropagation()
                 speak(quiz.word)
               }}
-              className="p-2 rounded-full transition cursor-pointer"
+              className="p-2 rounded-full transition cursor-pointer shrink-0"
               style={{ color: 'var(--accent)', backgroundColor: 'var(--accent-soft)' }}
               title="朗读发音"
+              aria-label="朗读发音"
             >
               <Volume2 className="w-5 h-5" />
             </button>
@@ -78,7 +80,7 @@ export function VocabQuizView({ quiz, activeQuizType }: ModuleQuizViewProps) {
           </div>
           {Array.isArray(quiz.examples) && quiz.examples.length > 0 && (
             <div
-              className="p-3.5 rounded-xl italic text-sm"
+              className="p-3.5 rounded-xl italic text-sm break-words"
               style={{
                 backgroundColor: 'var(--bg-surface-alt)',
                 border: '1px solid var(--border-color)',
@@ -93,8 +95,8 @@ export function VocabQuizView({ quiz, activeQuizType }: ModuleQuizViewProps) {
 
       {activeQuizType === 'OpenQa' && (
         <div className="space-y-2">
-          <div className="flex items-center gap-3">
-            <span className="text-2xl font-bold" style={{ color: 'var(--text-primary)' }}>
+          <div className="flex items-center gap-3 min-w-0">
+            <span className="text-2xl font-bold break-words" style={{ color: 'var(--text-primary)' }}>
               {quiz.word}
             </span>
             <button
@@ -103,8 +105,9 @@ export function VocabQuizView({ quiz, activeQuizType }: ModuleQuizViewProps) {
                 e.stopPropagation()
                 speak(quiz.word)
               }}
-              className="p-1.5 rounded-full transition cursor-pointer"
+              className="p-1.5 rounded-full transition cursor-pointer shrink-0"
               style={{ color: 'var(--accent)', backgroundColor: 'var(--accent-soft)' }}
+              aria-label="朗读发音"
             >
               <Volume2 className="w-4 h-4" />
             </button>
@@ -112,16 +115,28 @@ export function VocabQuizView({ quiz, activeQuizType }: ModuleQuizViewProps) {
           <div className="text-sm" style={{ color: 'var(--text-secondary)' }}>
             {quiz.pos} {quiz.meaningZh}
           </div>
+          {quiz.prompt && (
+            <div
+              className="text-xs px-2.5 py-1.5 rounded inline-block"
+              style={{ backgroundColor: 'var(--accent-soft)', color: 'var(--accent)' }}
+            >
+              {quiz.prompt}
+            </div>
+          )}
         </div>
       )}
     </div>
   )
 }
 
-export function VocabReferenceView({ payload }: ModuleReferenceViewProps) {
+export function VocabReferenceView({
+  payload,
+  cloakBold = false,
+  cloakResetKey,
+}: ModuleReferenceViewProps) {
   const mnemonic = typeof payload.mnemonic === 'string' ? payload.mnemonic.trim() : ''
   return (
-    <div className="space-y-2.5 text-sm">
+    <div className="space-y-2.5 text-sm break-words">
       <div className="flex items-center gap-2">
         <span className="font-bold text-lg" style={{ color: 'var(--text-primary)' }}>
           {payload.word}
@@ -139,13 +154,17 @@ export function VocabReferenceView({ payload }: ModuleReferenceViewProps) {
           }}
           className="p-1 rounded cursor-pointer"
           style={{ color: 'var(--accent)' }}
+          aria-label="朗读发音"
         >
           <Volume2 className="w-4 h-4" />
         </button>
       </div>
       <div style={{ color: 'var(--text-primary)' }}>
         <span className="font-bold">释义：</span>
-        {payload.pos} {payload.meaningZh}
+        {payload.pos ? `${payload.pos} ` : ''}
+        <ClozeToken active={cloakBold} resetKey={`${cloakResetKey ?? ''}-meaning`}>
+          {payload.meaningZh}
+        </ClozeToken>
       </div>
       {mnemonic && (
         <div
@@ -159,13 +178,17 @@ export function VocabReferenceView({ payload }: ModuleReferenceViewProps) {
           <span className="font-extrabold mr-1.5" style={{ color: 'var(--accent)' }}>
             助记
           </span>
-          {mnemonic}
+          <ClozeToken active={cloakBold} resetKey={`${cloakResetKey ?? ''}-mn`}>
+            {mnemonic}
+          </ClozeToken>
         </div>
       )}
       {payload.rootsAffixes && (
         <div style={{ color: 'var(--text-secondary)' }}>
           <span className="font-bold" style={{ color: 'var(--text-primary)' }}>词根词缀：</span>
-          {payload.rootsAffixes}
+          <ClozeToken active={cloakBold} resetKey={`${cloakResetKey ?? ''}-root`}>
+            {payload.rootsAffixes}
+          </ClozeToken>
         </div>
       )}
       {Array.isArray(payload.examples) && payload.examples.length > 0 && (

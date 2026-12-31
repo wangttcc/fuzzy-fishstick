@@ -81,6 +81,7 @@ public sealed class ImportJobService(
         public required bool UseAiSplit { get; init; }
         public required DateTimeOffset CreatedAt { get; init; }
         public required CancellationTokenSource Cts { get; init; }
+        public bool CtsDisposed { get; set; }
         public Stopwatch Stopwatch { get; } = Stopwatch.StartNew();
 
         public object Gate { get; } = new();
@@ -177,8 +178,18 @@ public sealed class ImportJobService(
             rec.Status = "cancelled";
             rec.FinishedAt = DateTimeOffset.UtcNow;
             rec.Stopwatch.Stop();
+            if (!rec.CtsDisposed)
+            {
+                try
+                {
+                    rec.Cts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                    // already disposed safely
+                }
+            }
         }
-        rec.Cts.Cancel();
         return true;
     }
 
@@ -285,9 +296,12 @@ public sealed class ImportJobService(
                 }
                 finally
                 {
-                    lock (record.Gate)
+                    if (!ct.IsCancellationRequested)
                     {
-                        record.CompletedChunks++;
+                        lock (record.Gate)
+                        {
+                            record.CompletedChunks++;
+                        }
                     }
                     semaphore.Release();
                 }
@@ -331,6 +345,10 @@ public sealed class ImportJobService(
         }
         finally
         {
+            lock (record.Gate)
+            {
+                record.CtsDisposed = true;
+            }
             record.Cts.Dispose();
         }
     }

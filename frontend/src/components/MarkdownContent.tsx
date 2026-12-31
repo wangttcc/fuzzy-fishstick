@@ -6,6 +6,43 @@ export interface MarkdownContentProps {
   cloakResetKey?: string | number
 }
 
+export interface ClozeTokenProps {
+  active?: boolean
+  resetKey?: string | number
+  children: ReactNode
+  className?: string
+}
+
+export function ClozeToken({ active = false, resetKey, children, className = '' }: ClozeTokenProps) {
+  const [revealed, setRevealed] = useState(false)
+
+  useEffect(() => {
+    setRevealed(false)
+  }, [active, resetKey])
+
+  if (!active) return <>{children}</>
+
+  return (
+    <button
+      type="button"
+      onClick={(e) => {
+        e.stopPropagation()
+        setRevealed((v) => !v)
+      }}
+      title={revealed ? '点击重新遮罩' : '点击揭晓重点'}
+      className={`inline px-1 py-0.5 mx-0.5 font-bold rounded cursor-pointer transition align-baseline break-words text-left ${className}`}
+      style={{
+        backgroundColor: 'var(--accent-soft)',
+        color: revealed ? 'var(--text-primary)' : 'transparent',
+        border: revealed ? '1px solid var(--accent)' : '1.5px dashed var(--accent)',
+        userSelect: revealed ? 'text' : 'none',
+      }}
+    >
+      <span className={revealed ? '' : 'opacity-0'}>{children}</span>
+    </button>
+  )
+}
+
 function splitTableRow(line: string): string[] {
   const trimmed = line.trim().replace(/^\|/, '').replace(/\|$/, '')
   return trimmed.split('|').map((cell) => cell.trim())
@@ -27,6 +64,11 @@ function isIndentedSubItem(line: string): boolean {
 
 function stripSubItemPrefix(line: string): string {
   return line.replace(/^\s+(?:[-*]|\d+\.)\s+/, '')
+}
+
+function isBlockquoteLine(trimmed: string): boolean {
+  // Do not treat comparison operators like ">=85KB" as Markdown blockquotes
+  return /^>(?!=)\s*/.test(trimmed) && !/^>=/.test(trimmed)
 }
 
 export function MarkdownContent({
@@ -87,7 +129,7 @@ export function MarkdownContent({
 
   function renderInline(text: string): ReactNode[] {
     const nodes: ReactNode[] = []
-    const pattern = /(\*\*[^*]+\*\*|`[^`]+`)/g
+    const pattern = /(\*\*(?:(?!\*\*).)+\*\*|`[^`]+`)/g
     let lastIndex = 0
     let match: RegExpExecArray | null
     let key = 0
@@ -112,7 +154,7 @@ export function MarkdownContent({
                 setRevealedMap((prev) => ({ ...prev, [id]: !prev[id] }))
               }}
               title={isRevealed ? '点击重新遮罩' : '点击查看重点'}
-              className="inline-flex items-center px-1.5 py-0 mx-0.5 font-bold rounded cursor-pointer transition align-baseline"
+              className="inline px-1 py-0.5 mx-0.5 font-bold rounded cursor-pointer transition align-baseline break-words text-left"
               style={{
                 backgroundColor: 'var(--accent-soft)',
                 color: isRevealed ? 'var(--text-primary)' : 'transparent',
@@ -212,10 +254,10 @@ export function MarkdownContent({
       continue
     }
 
-    // Blockquote (> ...)
-    if (/^>\s*/.test(trimmed)) {
+    // Blockquote (> ...), excluding comparison operators like ">=85KB"
+    if (isBlockquoteLine(trimmed)) {
       const quoteLines: string[] = []
-      while (i < lines.length && /^>\s*/.test(lines[i].trim())) {
+      while (i < lines.length && isBlockquoteLine(lines[i].trim())) {
         quoteLines.push(lines[i].trim().replace(/^>\s*/, ''))
         i++
       }
@@ -240,8 +282,8 @@ export function MarkdownContent({
       continue
     }
 
-    // Headings (# / ## / ###)
-    const headingMatch = /^(#{1,3})\s+(.+)$/.exec(trimmed)
+    // Headings (# / ## / ### / ####)
+    const headingMatch = /^(#{1,4})\s+(.+)$/.exec(trimmed)
     if (headingMatch) {
       const level = headingMatch[1].length
       const cls =
@@ -303,8 +345,8 @@ export function MarkdownContent({
                     return (
                       <td
                         key={ci}
-                        className={`px-3 py-1.5 whitespace-nowrap ${
-                          isNumericCell(cell) ? 'font-mono tabular-nums text-right' : 'text-left'
+                        className={`px-3 py-1.5 ${
+                          isNumericCell(cell) ? 'font-mono tabular-nums text-right whitespace-nowrap' : 'text-left break-words'
                         }`}
                         style={{ color: 'var(--text-primary)' }}
                       >
@@ -337,12 +379,12 @@ export function MarkdownContent({
       blocks.push(
         <ul key={key++} className="space-y-1.5 pl-4 list-disc">
           {items.map((item, idx) => (
-            <li key={idx} className="leading-relaxed">
+            <li key={idx} className="leading-relaxed break-words">
               {renderInline(item.text)}
               {item.children.length > 0 && (
                 <ul className="mt-1.5 space-y-1 pl-4 list-disc">
                   {item.children.map((ch, ci) => (
-                    <li key={ci} className="leading-relaxed">
+                    <li key={ci} className="leading-relaxed break-words">
                       {renderInline(ch)}
                     </li>
                   ))}
@@ -371,12 +413,12 @@ export function MarkdownContent({
       blocks.push(
         <ol key={key++} className="space-y-1.5 pl-5 list-decimal">
           {items.map((item, idx) => (
-            <li key={idx} className="leading-relaxed">
+            <li key={idx} className="leading-relaxed break-words">
               {renderInline(item.text)}
               {item.children.length > 0 && (
                 <ul className="mt-1.5 space-y-1 pl-4 list-disc">
                   {item.children.map((ch, ci) => (
-                    <li key={ci} className="leading-relaxed">
+                    <li key={ci} className="leading-relaxed break-words">
                       {renderInline(ch)}
                     </li>
                   ))}
@@ -389,7 +431,7 @@ export function MarkdownContent({
       continue
     }
 
-    // Paragraph (preserve single line breaks instead of collapsing with space)
+    // Paragraph (preserve single line breaks)
     const paraLines: string[] = []
     while (i < lines.length) {
       const raw = lines[i]
@@ -398,8 +440,8 @@ export function MarkdownContent({
         !t ||
         /^---+$/.test(t) ||
         t.startsWith('```') ||
-        /^>\s*/.test(t) ||
-        /^(#{1,3})\s+/.test(t) ||
+        isBlockquoteLine(t) ||
+        /^(#{1,4})\s+/.test(t) ||
         /^[-*]\s+/.test(raw) ||
         /^\d+\.\s+/.test(raw) ||
         (t.includes('|') && i + 1 < lines.length && isSeparatorRow(lines[i + 1]))
@@ -410,7 +452,7 @@ export function MarkdownContent({
       i++
     }
     blocks.push(
-      <p key={key++} className="leading-relaxed" style={{ color: 'var(--text-primary)' }}>
+      <p key={key++} className="leading-relaxed break-words" style={{ color: 'var(--text-primary)' }}>
         {paraLines.map((pl, pi) => (
           <Fragment key={pi}>
             {pi > 0 && <br />}
@@ -421,5 +463,5 @@ export function MarkdownContent({
     )
   }
 
-  return <div className="space-y-2.5 text-sm">{blocks}</div>
+  return <div className="space-y-2.5 text-sm break-words">{blocks}</div>
 }

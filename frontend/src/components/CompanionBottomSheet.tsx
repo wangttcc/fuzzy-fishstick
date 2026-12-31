@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Play, Pause, RotateCcw, Moon, Sparkles, X, Maximize2, Minimize2 } from 'lucide-react'
 import { useCompanion } from '../context/CompanionContext'
 import { useTheme, THEMES } from '../context/ThemeContext'
@@ -36,13 +36,30 @@ export function CompanionBottomSheet({ open, onClose }: { open: boolean; onClose
     wakeUp,
   } = useCompanion()
 
+  useEffect(() => {
+    if (!open) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        onClose()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [open, onClose])
+
   if (!open) return null
   const currentLabel = MOOD_LABELS[mood]
   const currentImg = getCompanionImage(companion, mood)
   const companionName = getCompanionDisplayName(companion)
 
   return (
-    <div className="md:hidden fixed inset-0 z-50 flex flex-col justify-end">
+    <div
+      className="md:hidden fixed inset-0 z-50 flex flex-col justify-end"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`${companionName}伴学空间`}
+    >
       {/* Backdrop */}
       <div
         className="absolute inset-0 bg-black/45 transition-opacity"
@@ -180,7 +197,14 @@ export function CompanionBottomSheet({ open, onClose }: { open: boolean; onClose
               <div className="flex gap-1.5">
                 <button
                   type="button"
-                  onClick={isRunning ? pausePomodoro : startPomodoro}
+                  onClick={() => {
+                    if (isRunning) {
+                      pausePomodoro()
+                    } else {
+                      onClose()
+                      startPomodoro()
+                    }
+                  }}
                   className="dt-btn-primary flex-1 py-1.5 text-xs inline-flex items-center justify-center gap-1"
                 >
                   {isRunning ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}

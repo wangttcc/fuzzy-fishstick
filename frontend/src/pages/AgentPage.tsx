@@ -1,19 +1,9 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Bot, Send, Trash2, ChevronDown, ChevronUp, ArrowRight, Loader2, Wrench } from 'lucide-react'
-import { streamAgentChat } from '../api/client'
+import { Bot, Send, Trash2, ChevronDown, ChevronUp, ArrowRight, Loader2, Wrench, Square } from 'lucide-react'
 import { MarkdownContent } from '../components/MarkdownContent'
-import type { AgentClientAction, AgentToolStep, ChatMessage } from '../types'
-
-interface AgentUiMessage {
-  id: string
-  role: 'user' | 'assistant'
-  content: string
-  steps: AgentToolStep[]
-  actions: AgentClientAction[]
-  streaming?: boolean
-  error?: string
-}
+import { useAgentChat } from '../context/AgentChatContext'
+import { saveStudyReturnTarget } from '../utils/studyNav'
 
 const STARTER_PROMPTS = [
   '分析我的薄弱点并拉 10 题抽查',
@@ -32,128 +22,34 @@ function prettyJson(raw?: string): string {
 
 export function AgentPage() {
   const navigate = useNavigate()
-  const [messages, setMessages] = useState<AgentUiMessage[]>([])
-  const [input, setInput] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [openSteps, setOpenSteps] = useState<Record<string, boolean>>({})
-  const abortRef = useRef<AbortController | null>(null)
+  const {
+    messages,
+    input,
+    setInput,
+    busy,
+    openSteps,
+    toggleSteps,
+    sendMessage,
+    stopGeneration,
+    clearChat,
+  } = useAgentChat()
   const bottomRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages])
 
-  useEffect(() => {
-    return () => abortRef.current?.abort()
-  }, [])
-
-  async function sendMessage(rawText?: string) {
-    const text = (rawText ?? input).trim()
-    if (!text || busy) return
-
-    const history: ChatMessage[] = messages
-      .filter((m) => !m.error && m.content.trim())
-      .map((m) => ({ role: m.role, content: m.content }))
-
-    const userMsg: AgentUiMessage = {
-      id: `u-${Date.now()}`,
-      role: 'user',
-      content: text,
-      steps: [],
-      actions: [],
+  function handleActionClick(targetPath: string) {
+    const returnState = { returnTo: '/agent', returnLabel: '返回 D老师助教' }
+    if (targetPath.startsWith('/study/')) {
+      const sid = targetPath.slice('/study/'.length).split('?')[0]
+      if (sid) saveStudyReturnTarget(sid, returnState)
     }
-    const assistantId = `a-${Date.now()}`
-    const assistantMsg: AgentUiMessage = {
-      id: assistantId,
-      role: 'assistant',
-      content: '',
-      steps: [],
-      actions: [],
-      streaming: true,
-    }
-
-    setInput('')
-    setMessages((prev) => [...prev, userMsg, assistantMsg])
-    setBusy(true)
-
-    const ac = new AbortController()
-    abortRef.current = ac
-
-    try {
-      await streamAgentChat(
-        { history, message: text },
-        (ev) => {
-          setMessages((prev) =>
-            prev.map((m) => {
-              if (m.id !== assistantId) return m
-              if (ev.type === 'tool_call') {
-                return {
-                  ...m,
-                  steps: [
-                    ...m.steps,
-                    {
-                      toolName: ev.toolName ?? '',
-                      toolLabel: ev.toolLabel ?? ev.toolName ?? '工具',
-                      argumentsJson: ev.argumentsJson ?? '{}',
-                    },
-                  ],
-                }
-              }
-              if (ev.type === 'tool_result') {
-                const steps = [...m.steps]
-                const idx = steps.findIndex(
-                  (s) => s.toolName === (ev.toolName ?? '') && s.resultJson === undefined
-                )
-                if (idx >= 0) {
-                  steps[idx] = { ...steps[idx], resultJson: ev.resultJson ?? '' }
-                }
-                return { ...m, steps }
-              }
-              if (ev.type === 'action' && ev.action) {
-                return { ...m, actions: [...m.actions, ev.action] }
-              }
-              if (ev.type === 'delta' && ev.text) {
-                return { ...m, content: m.content + ev.text }
-              }
-              if (ev.type === 'error') {
-                return { ...m, error: ev.error ?? '请求失败', streaming: false }
-              }
-              if (ev.type === 'done') {
-                return { ...m, streaming: false }
-              }
-              return m
-            })
-          )
-        },
-        ac.signal
-      )
-    } catch (e: any) {
-      if (e?.name !== 'AbortError') {
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.id === assistantId
-              ? { ...m, error: e?.message ?? '连接失败', streaming: false }
-              : m
-          )
-        )
-      }
-    } finally {
-      setMessages((prev) =>
-        prev.map((m) => (m.id === assistantId ? { ...m, streaming: false } : m))
-      )
-      setBusy(false)
-    }
-  }
-
-  function handleClear() {
-    abortRef.current?.abort()
-    setBusy(false)
-    setMessages([])
-    setOpenSteps({})
+    navigate(targetPath, { state: returnState })
   }
 
   return (
-    <div className="flex flex-col h-[calc(100dvh-11rem)] md:h-[calc(100dvh-5rem)] max-w-3xl mx-auto">
+    <div className="flex flex-col h-[calc(100dvh-10.5rem)] md:h-[calc(100dvh-4.5rem)] max-w-3xl mx-auto min-w-0">
       {/* Header */}
       <div className="flex items-center justify-between pb-3 shrink-0">
         <div className="flex items-center gap-2">
@@ -163,7 +59,7 @@ export function AgentPage() {
         {messages.length > 0 && (
           <button
             type="button"
-            onClick={handleClear}
+            onClick={clearChat}
             className="dt-btn-secondary inline-flex items-center gap-1 px-2.5 py-1.5 text-xs"
           >
             <Trash2 className="w-3.5 h-3.5" />
@@ -173,7 +69,7 @@ export function AgentPage() {
       </div>
 
       {/* Messages area */}
-      <div className="flex-1 min-h-0 overflow-y-auto space-y-4 pr-1 pb-4">
+      <div className="flex-1 min-h-0 min-w-0 overflow-y-auto space-y-4 pr-1 pb-4">
         {messages.length === 0 ? (
           <div className="h-full flex flex-col items-center justify-center gap-4 text-center py-8">
             <div
@@ -202,10 +98,10 @@ export function AgentPage() {
           </div>
         ) : (
           messages.map((m) => (
-            <div key={m.id} className={`flex flex-col ${m.role === 'user' ? 'items-end' : 'items-start'} gap-2`}>
+            <div key={m.id} className={`flex flex-col min-w-0 ${m.role === 'user' ? 'items-end' : 'items-start'} gap-2`}>
               {m.role === 'user' ? (
                 <div
-                  className="max-w-[85%] px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap"
+                  className="max-w-[85%] px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap break-words"
                   style={{
                     backgroundColor: 'var(--accent)',
                     color: 'var(--accent-text)',
@@ -216,15 +112,13 @@ export function AgentPage() {
                   {m.content}
                 </div>
               ) : (
-                <div className="w-full max-w-[92%] space-y-2">
-                  {/* Collapsible tool call trace (clean by default, inspectable when clicked) */}
+                <div className="w-full max-w-[92%] min-w-0 space-y-2">
+                  {/* Collapsible tool call trace */}
                   {m.steps.length > 0 && (
                     <div className="dt-panel-alt overflow-hidden">
                       <button
                         type="button"
-                        onClick={() =>
-                          setOpenSteps((prev) => ({ ...prev, [m.id]: !prev[m.id] }))
-                        }
+                        onClick={() => toggleSteps(m.id)}
                         className="w-full px-3 py-2 flex items-center justify-between text-xs font-semibold cursor-pointer"
                         style={{ color: 'var(--text-secondary)' }}
                       >
@@ -271,7 +165,7 @@ export function AgentPage() {
 
                   {/* Assistant reply */}
                   {(m.content || m.streaming || m.error) && (
-                    <div className="dt-panel px-4 py-3.5 text-sm leading-relaxed">
+                    <div className="dt-panel px-4 py-3.5 text-sm leading-relaxed overflow-x-auto">
                       {m.error ? (
                         <span style={{ color: 'var(--danger)' }}>{m.error}</span>
                       ) : m.content ? (
@@ -292,7 +186,7 @@ export function AgentPage() {
                         <button
                           key={idx}
                           type="button"
-                          onClick={() => navigate(act.targetPath)}
+                          onClick={() => handleActionClick(act.targetPath)}
                           className="dt-btn-primary inline-flex items-center gap-1.5 px-4 py-2 text-xs md:text-sm"
                         >
                           <span>{act.label}</span>
@@ -315,6 +209,7 @@ export function AgentPage() {
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing) return
             if (e.key === 'Enter' && !e.shiftKey) {
               e.preventDefault()
               void sendMessage()
@@ -325,15 +220,27 @@ export function AgentPage() {
           className="flex-1 bg-transparent outline-none resize-none px-2.5 py-2 text-sm max-h-28"
           style={{ color: 'var(--text-primary)' }}
         />
-        <button
-          type="button"
-          disabled={busy || !input.trim()}
-          onClick={() => void sendMessage()}
-          className="dt-btn-primary px-3.5 py-2 text-xs inline-flex items-center gap-1 shrink-0"
-        >
-          <Send className="w-3.5 h-3.5" />
-          发送
-        </button>
+        {busy ? (
+          <button
+            type="button"
+            onClick={stopGeneration}
+            className="dt-btn-secondary px-3.5 py-2 text-xs inline-flex items-center gap-1 shrink-0"
+            style={{ color: 'var(--danger)' }}
+          >
+            <Square className="w-3.5 h-3.5 fill-current" />
+            停止
+          </button>
+        ) : (
+          <button
+            type="button"
+            disabled={!input.trim()}
+            onClick={() => void sendMessage()}
+            className="dt-btn-primary px-3.5 py-2 text-xs inline-flex items-center gap-1 shrink-0"
+          >
+            <Send className="w-3.5 h-3.5" />
+            发送
+          </button>
+        )}
       </div>
     </div>
   )

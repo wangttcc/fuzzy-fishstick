@@ -274,3 +274,35 @@ export interface AgentStreamEvent {
   action?: AgentClientAction | null
   error?: string | null
 }
+
+export type StudyPlanMode = 'Daily' | 'Review' | 'Cram' | 'Interview' | 'Feynman' | 'Mistakes'
+
+export interface StudyScheduleTask {
+  id: string
+  title: string
+  timeSlot: string
+  durationMinutes: number
+  deckId?: string | null
+  mode: StudyPlanMode
+  targetCount: number
+  note: string
+}
+
+export interface StudyScheduleDay {
+  dayOfWeek: number // 1=Mon .. 7=Sun
+  isRestDay: boolean
+  dailyTargetCount?: number | null
+  tasks: StudyScheduleTask[]
+}
+
+export interface StudyPlanConfig {
+  enabled: boolean
+  planName: string
+  goalTitle: string
+  targetDate?: string | null
+  dailyTargetCount: number
+  dailyMinutesTarget: number
+  weeklySchedule: StudyScheduleDay[]
+  completedTaskKeys: string[]
+  updatedAt: string
+}

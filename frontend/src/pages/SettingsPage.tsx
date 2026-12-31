@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react'
-import { CheckCircle2, XCircle, Download, Activity, Palette, Type, Sparkles, Eye, EyeOff, Trash2, Smartphone, Laptop, Receipt, RefreshCw, ExternalLink, Info } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
+import { CheckCircle2, XCircle, Download, Activity, Palette, Type, Sparkles, Eye, EyeOff, Trash2, Smartphone, Laptop, Receipt, RefreshCw, ExternalLink, Info, CalendarDays } from 'lucide-react'
 import { api, testLanServer, triggerBackupDownload } from '../api/client'
 import {
   getRuntimeConfig,
@@ -63,6 +64,7 @@ function clearSettingsDraftKeys(keys: (keyof SettingsDraft)[]): void {
 }
 
 export function SettingsPage() {
+  const navigate = useNavigate()
   const { theme, setTheme, font, setFont, companion, setCompanion } = useTheme()
   const { setDailyGoal } = useCompanion()
   const [settings, setSettings] = useState<SettingsResponse | null>(null)
@@ -90,10 +92,13 @@ export function SettingsPage() {
   const [lanTestMsg, setLanTestMsg] = useState<{ ok: boolean; text: string } | null>(null)
   const [testingLan, setTestingLan] = useState(false)
   const [pcLanAddresses, setPcLanAddresses] = useState<string[]>([])
+  const reloadSeqRef = useRef(0)
 
   async function reloadSettingsForCurrentMode() {
+    const seq = ++reloadSeqRef.current
     try {
       const [loaded, health] = await Promise.all([api.getSettings(), api.health().catch(() => null)])
+      if (seq !== reloadSeqRef.current) return
       const draft = readSettingsDraft()
       setSettings({
         ...loaded,
@@ -275,7 +280,7 @@ export function SettingsPage() {
     }
   }
 
-  if (!settings) return <div className="py-12 text-center opacity-60">加载设置中...</div>
+  if (!settings) return <div className="py-12 text-center" style={{ color: 'var(--text-muted-on-app)' }}>加载设置中...</div>
 
   return (
     <div className="space-y-6">
@@ -866,10 +871,21 @@ export function SettingsPage() {
             />
           </label>
         </div>
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
           <button type="button" onClick={handleSave} className="dt-btn-primary px-4 py-2 text-sm">
             保存偏好
           </button>
+          <a
+            href="#/plan"
+            onClick={(e) => {
+              e.preventDefault()
+              navigate('/plan')
+            }}
+            className="dt-btn-secondary inline-flex items-center gap-1.5 px-4 py-2 text-sm"
+          >
+            <CalendarDays className="w-4 h-4" style={{ color: 'var(--accent)' }} />
+            配置自定义学习计划与日程
+          </a>
           {savedMsg && <span className="text-sm font-medium" style={{ color: 'var(--success)' }}>{savedMsg}</span>}
           {saveError && <span className="text-sm font-medium" style={{ color: 'var(--danger)' }}>{saveError}</span>}
         </div>

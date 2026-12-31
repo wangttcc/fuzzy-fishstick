@@ -1,10 +1,10 @@
-import { MarkdownContent } from '../components/MarkdownContent'
+import { ClozeToken, MarkdownContent } from '../components/MarkdownContent'
 import type { ModuleQuizViewProps, ModuleReferenceViewProps } from './registry'
 
 export function GenericQuizView({ quiz }: ModuleQuizViewProps) {
   return (
     <div
-      className="text-lg font-semibold whitespace-pre-wrap leading-relaxed"
+      className="text-lg font-semibold whitespace-pre-wrap leading-relaxed break-words"
       style={{ color: 'var(--text-primary)' }}
     >
       {quiz.prompt}
@@ -22,7 +22,7 @@ export function GenericReferenceView({
   const keyPoints = Array.isArray(payload.keyPoints) ? payload.keyPoints.filter(Boolean) : []
 
   return (
-    <div className="space-y-3.5 text-sm">
+    <div className="space-y-3.5 text-sm min-w-0">
       {mnemonic && (
         <div
           className="px-3.5 py-2.5 rounded-r text-sm leading-relaxed"
@@ -35,7 +35,9 @@ export function GenericReferenceView({
           <span className="font-extrabold mr-1.5" style={{ color: 'var(--accent)' }}>
             记忆口诀
           </span>
-          <span className="font-semibold">{mnemonic}</span>
+          <ClozeToken active={cloakBold} resetKey={`${cloakResetKey ?? ''}-mn`} className="font-semibold">
+            {mnemonic}
+          </ClozeToken>
         </div>
       )}
 
@@ -44,7 +46,7 @@ export function GenericReferenceView({
           参考答案
         </div>
         <div
-          className="p-3 rounded-lg"
+          className="p-3 rounded-lg overflow-x-auto"
           style={{
             backgroundColor: 'var(--bg-surface-alt)',
             border: '1px solid var(--border-color)',
@@ -68,7 +70,13 @@ export function GenericReferenceView({
             style={{ color: 'var(--text-primary)' }}
           >
             {keyPoints.map((k: string, idx: number) => (
-              <li key={idx}>{k}</li>
+              <li key={idx}>
+                <MarkdownContent
+                  content={k}
+                  cloakBold={cloakBold}
+                  cloakResetKey={`${cloakResetKey ?? ''}-kp-${idx}`}
+                />
+              </li>
             ))}
           </ul>
         </div>
@@ -76,7 +84,7 @@ export function GenericReferenceView({
 
       {payload.notes && (
         <div
-          className="px-3 py-2 rounded-lg text-xs leading-relaxed"
+          className="px-3 py-2 rounded-lg text-xs leading-relaxed break-words"
           style={{
             backgroundColor: 'var(--bg-surface-alt)',
             color: 'var(--text-secondary)',

@@ -707,20 +707,34 @@ public sealed class DeepSeekClient(
         var client = httpClientFactory.CreateClient("DeepSeek");
         client.Timeout = TimeSpan.FromSeconds(Math.Clamp(timeoutSeconds ?? _options.TimeoutSeconds, 5, 120));
 
+        var isReasoner = model.Contains("reasoner", StringComparison.OrdinalIgnoreCase);
         object payload = expectJson
-            ? new
-            {
-                model,
-                temperature = 0.2,
-                response_format = new { type = "json_object" },
-                messages = messages.Select(m => new { role = m.Role, content = m.Content }).ToArray()
-            }
-            : new
-            {
-                model,
-                temperature = 0.4,
-                messages = messages.Select(m => new { role = m.Role, content = m.Content }).ToArray()
-            };
+            ? (isReasoner
+                ? new
+                {
+                    model,
+                    response_format = new { type = "json_object" },
+                    messages = messages.Select(m => new { role = m.Role, content = m.Content }).ToArray()
+                }
+                : new
+                {
+                    model,
+                    temperature = 0.2,
+                    response_format = new { type = "json_object" },
+                    messages = messages.Select(m => new { role = m.Role, content = m.Content }).ToArray()
+                })
+            : (isReasoner
+                ? new
+                {
+                    model,
+                    messages = messages.Select(m => new { role = m.Role, content = m.Content }).ToArray()
+                }
+                : new
+                {
+                    model,
+                    temperature = 0.4,
+                    messages = messages.Select(m => new { role = m.Role, content = m.Content }).ToArray()
+                });
 
         for (var attempt = 0; attempt < 2; attempt++)
         {
@@ -971,8 +985,9 @@ public sealed class DeepSeekClient(
 
     private static bool IsValidKey(string? key) =>
         !string.IsNullOrWhiteSpace(key) &&
-        !key.Contains("your-deepseek-api-key", StringComparison.OrdinalIgnoreCase) &&
-        !key.Contains("your-", StringComparison.OrdinalIgnoreCase);
+        !key.Trim().Equals("your-deepseek-api-key", StringComparison.OrdinalIgnoreCase) &&
+        !key.Trim().Equals("sk-your-deepseek-key", StringComparison.OrdinalIgnoreCase) &&
+        !key.Trim().Equals("your-api-key", StringComparison.OrdinalIgnoreCase);
 
     private static string BuildCompletionsUrl(string baseUrl)
     {

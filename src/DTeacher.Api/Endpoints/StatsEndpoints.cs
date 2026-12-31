@@ -23,15 +23,16 @@ public static class StatsEndpoints
             var dueToday = memoryStates.Count(m => m.State != MemoryStage.New && m.DueAt <= now);
             var newTotal = memoryStates.Count(m => m.State == MemoryStage.New);
             var relearningCount = memoryStates.Count(m => m.State == MemoryStage.Relearning);
-            var totalItems = memoryStates.Count;
+            var totalItems = await db.KnowledgeItems.AsNoTracking().CountAsync(ct);
 
-            var logs90 = await db.ReviewLogs
+            var start365 = todayLocal.AddDays(-364);
+            var logs365 = await db.ReviewLogs
                 .AsNoTracking()
-                .Where(r => r.ReviewedAt >= start90.AddDays(-1))
+                .Where(r => r.ReviewedAt >= start365.AddDays(-1))
                 .Select(r => new { r.ItemId, r.FinalRating, r.ReviewedAt })
                 .ToListAsync(ct);
 
-            var countByDate = logs90
+            var countByDate = logs365
                 .GroupBy(l => l.ReviewedAt.ToLocalTime().Date)
                 .ToDictionary(g => g.Key, g => g.Count());
 
@@ -39,7 +40,7 @@ public static class StatsEndpoints
 
             // Streak calculation
             var streak = 0;
-            for (var i = 0; i < 90; i++)
+            for (var i = 0; i < 365; i++)
             {
                 var d = todayLocal.AddDays(-i);
                 if (countByDate.GetValueOrDefault(d, 0) > 0)

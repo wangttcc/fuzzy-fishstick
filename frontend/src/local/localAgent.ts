@@ -17,6 +17,12 @@ interface LocalTool {
   execute: (args: Record<string, any>) => Promise<{ outputJson: string; action?: AgentClientAction }>
 }
 
+function parseSafeLimit(raw: any, fallback = 10, max = 20): number {
+  const n = Number(raw)
+  if (!Number.isFinite(n) || n <= 0) return fallback
+  return Math.min(max, Math.max(1, Math.floor(n)))
+}
+
 const tools: LocalTool[] = [
   {
     displayName: '查询学习概览',
@@ -26,17 +32,29 @@ const tools: LocalTool[] = [
       parameters: { type: 'object', properties: {} },
     },
     execute: async () => {
-      const [overview, decks] = await Promise.all([localBackend.getOverview(), localBackend.getDecks()])
+      const [overview, decks, mistakes] = await Promise.all([
+        localBackend.getOverview(),
+        localBackend.getDecks(),
+        localBackend.getMistakes(),
+      ])
       return {
         outputJson: JSON.stringify({
           dueToday: overview.dueToday,
           newTotal: overview.newTotal,
           relearningCount: overview.relearningCount,
+          activeMistakeCount: mistakes.length,
           totalItems: overview.totalItems,
           completedToday: overview.completedToday,
           streakDays: overview.streakDays,
           weakTags: overview.weakTags.slice(0, 8),
-          decks: decks.map((d) => ({ id: d.id, name: d.name, total: d.totalCount, due: d.dueCount, newCount: d.newCount })),
+          decks: decks.map((d) => ({
+            id: d.id,
+            name: d.name,
+            moduleType: d.moduleType,
+            total: d.totalCount,
+            due: d.dueCount,
+            newCount: d.newCount,
+          })),
         }),
       }
     },
@@ -55,7 +73,7 @@ const tools: LocalTool[] = [
       },
     },
     execute: async (args) => {
-      const limit = Math.min(20, Math.max(1, Number(args.limit ?? 10)))
+      const limit = parseSafeLimit(args.limit, 10, 20)
       const list = await localBackend.getMistakes(args.tag || undefined)
       const sliced = list.slice(0, limit).map((m) => ({
         itemId: m.itemId,
@@ -88,19 +106,31 @@ const tools: LocalTool[] = [
       },
     },
     execute: async (args) => {
-      const limit = Math.min(20, Math.max(1, Number(args.limit ?? 10)))
-      const res = await localBackend.getItems({
-        deckId: args.deckId || undefined,
-        keyword: args.keyword || undefined,
-        pageSize: 100,
-      })
+      const limit = parseSafeLimit(args.limit, 10, 20)
+      const [res, decks] = await Promise.all([
+        localBackend.getItems({
+          deckId: args.deckId || undefined,
+          keyword: args.keyword || undefined,
+          pageSize: 10000,
+        }),
+        localBackend.getDecks(),
+      ])
+      const deckNameById = new Map(decks.map((d) => [d.id, d.name]))
       const filtered = res.items
         .filter((i) => !args.state || (i.memoryState?.state ?? 'New').toLowerCase() === String(args.state).toLowerCase())
+        .sort((a, b) => {
+          const lapseDiff = (b.memoryState?.lapses ?? 0) - (a.memoryState?.lapses ?? 0)
+          if (lapseDiff !== 0) return lapseDiff
+          const aDue = new Date(a.memoryState?.dueAt ?? a.createdAt).getTime()
+          const bDue = new Date(b.memoryState?.dueAt ?? b.createdAt).getTime()
+          return aDue - bDue
+        })
         .slice(0, limit)
         .map((i) => ({
           id: i.id,
           title: i.title,
           deckId: i.deckId,
+          deckName: deckNameById.get(i.deckId) ?? '',
           moduleType: i.moduleType,
           state: i.memoryState?.state ?? 'New',
           lapses: i.memoryState?.lapses ?? 0,
@@ -142,7 +172,7 @@ const tools: LocalTool[] = [
           action: { type: 'navigate', label, targetPath: path, summary: mistakesOnly ? '错题速览' : '自由复习' },
         }
       }
-      const limit = Math.min(30, Math.max(1, Number(args.limit ?? 10)))
+      const limit = parseSafeLimit(args.limit, 10, 30)
       const sess = await localBackend.createSession({
         mode: args.mode || 'Daily',
         deckId: args.deckId || undefined,
@@ -168,6 +198,10 @@ export async function runLocalAgentChat(
   onEvent: (ev: AgentStreamEvent) => void,
   signal?: AbortSignal
 ): Promise<void> {
+  if (!body.message.trim()) {
+    onEvent({ type: 'error', error: '请输入你的问题。' })
+    return
+  }
   const messages: Record<string, any>[] = [{ role: 'system', content: SYSTEM_PROMPT }]
   for (const m of body.history.slice(-10)) {
     if ((m.role === 'user' || m.role === 'assistant') && m.content.trim()) {
@@ -180,7 +214,9 @@ export async function runLocalAgentChat(
   const seen = new Set<string>()
 
   for (let step = 0; step < MAX_STEPS; step++) {
+    if (signal?.aborted) return
     const turn = await completeWithTools(messages, defs, signal)
+    if (signal?.aborted) return
     if (!turn.success) {
       onEvent({ type: 'error', error: turn.errorMessage ?? 'Agent 调用失败' })
       return
@@ -202,6 +238,7 @@ export async function runLocalAgentChat(
     })
 
     for (const tc of turn.toolCalls) {
+      if (signal?.aborted) return
       const tool = toolMap.get(tc.name)
       const normArgs = (tc.argumentsJson || '{}').trim()
       const sig = `${tc.name.toLowerCase()}::${normArgs}`
@@ -241,10 +278,12 @@ export async function runLocalAgentChat(
     }
   }
 
+  if (signal?.aborted) return
   messages.push({ role: 'system', content: '工具调用已达上限，请直接总结回复用户。' })
   const finalTurn = await completeWithTools(messages, [], signal)
-  if (finalTurn.success && finalTurn.content) {
-    onEvent({ type: 'delta', text: finalTurn.content })
+  if (signal?.aborted) return
+  if (finalTurn.success) {
+    if (finalTurn.content) onEvent({ type: 'delta', text: finalTurn.content })
     onEvent({ type: 'done' })
   } else {
     onEvent({ type: 'error', error: finalTurn.errorMessage ?? 'Agent 总结失败' })

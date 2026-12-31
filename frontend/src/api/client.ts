@@ -18,6 +18,7 @@ import type {
   SessionNextResponse,
   SettingsResponse,
   StatsOverview,
+  StudyPlanConfig,
 } from '../types'
 import { buildApiUrl, isStandaloneMode, normalizeServerUrl } from './runtimeConfig'
 import { localBackend } from '../local/localBackend'
@@ -160,8 +161,29 @@ export const api = {
       ? localBackend.createDeck(body)
       : request<DeckSummary>('/api/decks', { method: 'POST', body: JSON.stringify(body) }),
 
+  updateDeck: (
+    id: string,
+    body: { name?: string; description?: string; dailyNewLimit?: number; targetRetention?: number }
+  ): Promise<DeckSummary> =>
+    isStandaloneMode()
+      ? localBackend.updateDeck(id, body)
+      : request<DeckSummary>(`/api/decks/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
+
   deleteDeck: (id: string): Promise<void> =>
     isStandaloneMode() ? localBackend.deleteDeck(id) : request<void>(`/api/decks/${id}`, { method: 'DELETE' }),
+
+  getStudyPlan: (): Promise<StudyPlanConfig> =>
+    isStandaloneMode() ? localBackend.getStudyPlan() : request<StudyPlanConfig>('/api/plan'),
+
+  saveStudyPlan: (plan: StudyPlanConfig): Promise<StudyPlanConfig> =>
+    isStandaloneMode()
+      ? localBackend.saveStudyPlan(plan)
+      : request<StudyPlanConfig>('/api/plan', { method: 'PUT', body: JSON.stringify(plan) }),
+
+  toggleStudyPlanTask: (body: { date: string; taskId: string; completed: boolean }): Promise<StudyPlanConfig> =>
+    isStandaloneMode()
+      ? localBackend.toggleStudyPlanTask(body)
+      : request<StudyPlanConfig>('/api/plan/toggle-task', { method: 'POST', body: JSON.stringify(body) }),
 
   getItems: (params?: { deckId?: string; keyword?: string; tag?: string; pageSize?: number }) => {
     if (isStandaloneMode()) return localBackend.getItems(params)

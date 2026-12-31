@@ -134,7 +134,34 @@ public static class DeckEndpoints
             deck.UpdatedAt = DateTimeOffset.UtcNow;
 
             await db.SaveChangesAsync(ct);
-            return Results.Ok(deck);
+
+            var now = DateTimeOffset.UtcNow;
+            var itemStats = await db.KnowledgeItems
+                .AsNoTracking()
+                .Include(i => i.MemoryState)
+                .Where(i => i.DeckId == deck.Id)
+                .Select(i => new
+                {
+                    State = i.MemoryState != null ? i.MemoryState.State : MemoryStage.New,
+                    DueAt = i.MemoryState != null ? i.MemoryState.DueAt : now
+                })
+                .ToListAsync(ct);
+
+            return Results.Ok(new
+            {
+                deck.Id,
+                deck.Name,
+                deck.Description,
+                deck.ModuleType,
+                deck.DailyNewLimit,
+                deck.TargetRetention,
+                deck.CreatedAt,
+                deck.UpdatedAt,
+                totalCount = itemStats.Count,
+                newCount = itemStats.Count(x => x.State == MemoryStage.New),
+                dueCount = itemStats.Count(x => x.State != MemoryStage.New && x.DueAt <= now),
+                learningCount = itemStats.Count(x => x.State is MemoryStage.Learning or MemoryStage.Relearning)
+            });
         });
 
         api.MapDelete("/decks/{id}", async (string id, DTeacherDbContext db, CancellationToken ct) =>
