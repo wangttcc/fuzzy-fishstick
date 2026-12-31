@@ -153,4 +153,77 @@ public sealed class StudyPlanHelperTests
         var pastSummary = StudyPlanHelper.BuildTodaySummary(pastPlan, _today);
         Assert.Equal(-3, pastSummary.CountdownDays);
     }
+
+    [Fact]
+    public void DatePlans_AddRemoveAndCarryOverWithDedup()
+    {
+        var basePlan = StudyPlanHelper.Normalize(new StudyPlanConfig
+        {
+            Enabled = false,
+            DailyTargetCount = 20,
+            WeeklySchedule =
+            [
+                new StudyScheduleDay
+                {
+                    DayOfWeek = 4, // Thursday (_today)
+                    Tasks =
+                    [
+                        new StudyScheduleTask { Id = "w1", Title = "Java 并发", DeckId = "d-java", Mode = "Daily", TargetCount = 10 },
+                        new StudyScheduleTask { Id = "w2", Title = "英语单词", DeckId = "d-vocab", Mode = "Daily", TargetCount = 10 }
+                    ]
+                }
+            ],
+            CompletedTaskKeys = ["2026-12-31:w2"],
+            Reminder = new StudyReminderSettings { Enabled = true, DailySummaryTime = "invalid", AdvanceMinutes = 999 }
+        }, _today);
+
+        // Reminder normalization
+        Assert.Equal("21:00", basePlan.Reminder.DailySummaryTime);
+        Assert.Equal(60, basePlan.Reminder.AdvanceMinutes);
+
+        // Add today custom task -> auto-enables plan
+        var withToday = StudyPlanHelper.AddDateTask(
+            basePlan,
+            "2026-12-31",
+            new StudyScheduleTask { Id = "dt1", Title = "Redis 持久化", DeckId = "d-redis", Mode = "Review", TargetCount = 5 },
+            _today);
+        Assert.True(withToday.Enabled);
+
+        var summary = StudyPlanHelper.BuildTodaySummary(withToday, _today);
+        Assert.Equal(3, summary.TotalTasksCount);
+        Assert.Equal(1, summary.CompletedTasksCount);
+
+        // Carry over unfinished (w1, dt1) to tomorrow
+        var (carried1, added1) = StudyPlanHelper.CarryOverUnfinishedTasks(
+            withToday, "2026-12-31", "2027-01-01", _today);
+        Assert.Equal(2, added1);
+
+        // Second carry over must deduplicate
+        var (carried2, added2) = StudyPlanHelper.CarryOverUnfinishedTasks(
+            carried1, "2026-12-31", "2027-01-01", _today);
+        Assert.Equal(0, added2);
+
+        // Remove custom date task
+        var removed = StudyPlanHelper.RemoveDateTask(carried2, "2026-12-31", "dt1", _today);
+        var afterSummary = StudyPlanHelper.BuildTodaySummary(removed, _today);
+        Assert.Equal(2, afterSummary.TotalTasksCount);
+    }
+
+    [Fact]
+    public void Normalize_PrunesStaleDatePlans()
+    {
+        var raw = new StudyPlanConfig
+        {
+            DatePlans =
+            [
+                new StudyDatePlan { Date = "2026-12-01", Tasks = [new StudyScheduleTask { Title = "旧任务" }] },
+                new StudyDatePlan { Date = "2027-01-01", Tasks = [new StudyScheduleTask { Title = "明日任务" }] },
+                new StudyDatePlan { Date = "2029-01-01", Tasks = [new StudyScheduleTask { Title = "太远任务" }] }
+            ]
+        };
+
+        var normalized = StudyPlanHelper.Normalize(raw, _today);
+        var only = Assert.Single(normalized.DatePlans);
+        Assert.Equal("2027-01-01", only.Date);
+    }
 }

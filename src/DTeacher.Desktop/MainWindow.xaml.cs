@@ -134,6 +134,14 @@ public partial class MainWindow : Window
                 Dispatcher.Invoke(() => SetFullScreen(Browser.CoreWebView2.ContainsFullScreenElement));
             };
 
+            Browser.CoreWebView2.PermissionRequested += (_, args) =>
+            {
+                if (args.PermissionKind == CoreWebView2PermissionKind.Notifications)
+                {
+                    args.State = CoreWebView2PermissionState.Allow;
+                }
+            };
+
             Browser.CoreWebView2.NewWindowRequested += (_, args) =>
             {
                 if (Uri.TryCreate(args.Uri, UriKind.Absolute, out var uri) &&

@@ -20,6 +20,7 @@ import type {
   SettingsResponse,
   StatsOverview,
   StudyPlanConfig,
+  StudyScheduleTask,
 } from '../types'
 import { buildApiUrl, isStandaloneMode, normalizeServerUrl } from './runtimeConfig'
 import { localBackend } from '../local/localBackend'
@@ -185,6 +186,30 @@ export const api = {
     isStandaloneMode()
       ? localBackend.toggleStudyPlanTask(body)
       : request<StudyPlanConfig>('/api/plan/toggle-task', { method: 'POST', body: JSON.stringify(body) }),
+
+  addStudyPlanDateTask: (body: { date: string; task: Partial<StudyScheduleTask> }): Promise<StudyPlanConfig> =>
+    isStandaloneMode()
+      ? localBackend.addStudyPlanDateTask(body)
+      : request<StudyPlanConfig>('/api/plan/date-tasks', { method: 'POST', body: JSON.stringify(body) }),
+
+  removeStudyPlanDateTask: (date: string, taskId: string): Promise<StudyPlanConfig> =>
+    isStandaloneMode()
+      ? localBackend.removeStudyPlanDateTask(date, taskId)
+      : request<StudyPlanConfig>(
+          `/api/plan/date-tasks/${encodeURIComponent(date)}/${encodeURIComponent(taskId)}`,
+          { method: 'DELETE' }
+        ),
+
+  carryOverStudyPlanTasks: (body: {
+    fromDate: string
+    toDate: string
+  }): Promise<{ plan: StudyPlanConfig; addedCount: number }> =>
+    isStandaloneMode()
+      ? localBackend.carryOverStudyPlanTasks(body)
+      : request<{ plan: StudyPlanConfig; addedCount: number }>('/api/plan/carry-over', {
+          method: 'POST',
+          body: JSON.stringify(body),
+        }),
 
   getItems: (params?: { deckId?: string; keyword?: string; tag?: string; pageSize?: number }) => {
     if (isStandaloneMode()) return localBackend.getItems(params)

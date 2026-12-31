@@ -1,4 +1,12 @@
-import type { DeckSummary, StudyPlanConfig, StudyPlanMode, StudyScheduleDay, StudyScheduleTask } from '../types'
+import type {
+  DeckSummary,
+  StudyDatePlan,
+  StudyPlanConfig,
+  StudyPlanMode,
+  StudyReminderSettings,
+  StudyScheduleDay,
+  StudyScheduleTask,
+} from '../types'
 
 export const DAY_LABELS: Record<number, string> = {
   1: '周一',
@@ -8,6 +16,52 @@ export const DAY_LABELS: Record<number, string> = {
   5: '周五',
   6: '周六',
   7: '周日',
+}
+
+export const DEFAULT_REMINDER_SETTINGS: StudyReminderSettings = {
+  enabled: true,
+  dailySummaryTime: '21:00',
+  advanceMinutes: 0,
+  enableSound: true,
+  enableDesktopNotification: true,
+}
+
+export const STUDY_PLAN_UPDATED_EVENT = 'dteacher-study-plan-updated'
+
+export function notifyStudyPlanUpdated(): void {
+  try {
+    window.dispatchEvent(new Event(STUDY_PLAN_UPDATED_EVENT))
+  } catch {
+    // ignore
+  }
+}
+
+export function playReminderChime(): void {
+  try {
+    const AudioCtx = window.AudioContext || (window as any).webkitAudioContext
+    if (!AudioCtx) return
+    const ctx = new AudioCtx()
+    const now = ctx.currentTime
+    const notes = [587.33, 880] // D5 -> A5 gentle chime
+    notes.forEach((freq, i) => {
+      const osc = ctx.createOscillator()
+      const gain = ctx.createGain()
+      osc.type = 'sine'
+      osc.frequency.setValueAtTime(freq, now + i * 0.16)
+      gain.gain.setValueAtTime(0.001, now + i * 0.16)
+      gain.gain.exponentialRampToValueAtTime(0.08, now + i * 0.16 + 0.03)
+      gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.16 + 0.28)
+      osc.connect(gain)
+      gain.connect(ctx.destination)
+      osc.start(now + i * 0.16)
+      osc.stop(now + i * 0.16 + 0.3)
+    })
+    window.setTimeout(() => {
+      void ctx.close().catch(() => {})
+    }, 800)
+  } catch {
+    // ignore autoplay/audio errors
+  }
 }
 
 export const PLAN_MODE_OPTIONS: { value: StudyPlanMode; label: string; desc: string }[] = [
@@ -40,9 +94,24 @@ export function getLocalDateKey(date: Date = new Date()): string {
   return `${y}-${m}-${d}`
 }
 
+export function getDateKeyWithOffset(daysOffset: number, baseDate: Date = new Date()): string {
+  const d = new Date(baseDate.getFullYear(), baseDate.getMonth(), baseDate.getDate() + daysOffset)
+  return getLocalDateKey(d)
+}
+
 export function getIsoDayOfWeek(date: Date = new Date()): number {
   const d = date.getDay()
   return d === 0 ? 7 : d
+}
+
+export function parseTimeToMinutes(timeStr: string | null | undefined): number | null {
+  if (!timeStr) return null
+  const m = /^(\d{2}):(\d{2})$/.exec(timeStr.trim())
+  if (!m) return null
+  const h = Number(m[1])
+  const min = Number(m[2])
+  if (h < 0 || h > 23 || min < 0 || min > 59) return null
+  return h * 60 + min
 }
 
 function clampInt(val: unknown, fallback: number, min: number, max: number): number {
@@ -65,6 +134,42 @@ function makeTaskId(): string {
   return Math.random().toString(36).slice(2, 12)
 }
 
+function normalizeTask(t: Partial<StudyScheduleTask>): StudyScheduleTask {
+  const modeKey = typeof t.mode === 'string' ? t.mode.trim().toLowerCase() : 'daily'
+  const mode: StudyPlanMode = MODE_CANONICAL[modeKey] ?? 'Daily'
+  return {
+    id: typeof t.id === 'string' && t.id.trim() ? t.id.trim() : makeTaskId(),
+    title: typeof t.title === 'string' && t.title.trim() ? t.title.trim() : '学习任务',
+    timeSlot: typeof t.timeSlot === 'string' ? t.timeSlot.trim() : '',
+    durationMinutes: clampInt(t.durationMinutes, 20, 5, 240),
+    deckId: typeof t.deckId === 'string' && t.deckId.trim() ? t.deckId.trim() : null,
+    mode,
+    targetCount: clampInt(t.targetCount, 10, 1, 200),
+    note: typeof t.note === 'string' ? t.note.trim() : '',
+  }
+}
+
+function normalizeReminder(raw: Partial<StudyReminderSettings> | null | undefined): StudyReminderSettings {
+  if (!raw || typeof raw !== 'object') return { ...DEFAULT_REMINDER_SETTINGS }
+  const timeVal =
+    typeof raw.dailySummaryTime === 'string' && parseTimeToMinutes(raw.dailySummaryTime) !== null
+      ? raw.dailySummaryTime.trim()
+      : typeof raw.dailySummaryTime === 'string' && raw.dailySummaryTime.trim() === ''
+      ? ''
+      : DEFAULT_REMINDER_SETTINGS.dailySummaryTime
+
+  const adv = Number(raw.advanceMinutes)
+  const advanceMinutes = Number.isFinite(adv) ? Math.min(60, Math.max(0, Math.round(adv))) : 0
+
+  return {
+    enabled: raw.enabled !== false,
+    dailySummaryTime: timeVal,
+    advanceMinutes,
+    enableSound: raw.enableSound !== false,
+    enableDesktopNotification: raw.enableDesktopNotification !== false,
+  }
+}
+
 export function createDefaultStudyPlan(now: Date = new Date()): StudyPlanConfig {
   return {
     enabled: false,
@@ -80,6 +185,8 @@ export function createDefaultStudyPlan(now: Date = new Date()): StudyPlanConfig 
       tasks: [],
     })),
     completedTaskKeys: [],
+    reminder: { ...DEFAULT_REMINDER_SETTINGS },
+    datePlans: [],
     updatedAt: now.toISOString(),
   }
 }
@@ -106,24 +213,9 @@ export function normalizeStudyPlan(
       const dow = Number(day.dayOfWeek)
       if (!Number.isInteger(dow) || dow < 1 || dow > 7 || dayMap.has(dow)) continue
 
-      const tasks: StudyScheduleTask[] = []
-      if (Array.isArray(day.tasks)) {
-        for (const t of day.tasks) {
-          if (!t || typeof t !== 'object') continue
-          const modeKey = typeof t.mode === 'string' ? t.mode.trim().toLowerCase() : 'daily'
-          const mode: StudyPlanMode = MODE_CANONICAL[modeKey] ?? 'Daily'
-          tasks.push({
-            id: typeof t.id === 'string' && t.id.trim() ? t.id.trim() : makeTaskId(),
-            title: typeof t.title === 'string' && t.title.trim() ? t.title.trim() : '学习任务',
-            timeSlot: typeof t.timeSlot === 'string' ? t.timeSlot.trim() : '',
-            durationMinutes: clampInt(t.durationMinutes, 20, 5, 240),
-            deckId: typeof t.deckId === 'string' && t.deckId.trim() ? t.deckId.trim() : null,
-            mode,
-            targetCount: clampInt(t.targetCount, 10, 1, 200),
-            note: typeof t.note === 'string' ? t.note.trim() : '',
-          })
-        }
-      }
+      const tasks: StudyScheduleTask[] = Array.isArray(day.tasks)
+        ? day.tasks.filter((t) => t && typeof t === 'object').map((t) => normalizeTask(t))
+        : []
 
       const dayTarget =
         day.dailyTargetCount === null || day.dailyTargetCount === undefined
@@ -168,6 +260,26 @@ export function normalizeStudyPlan(
     }
   }
 
+  const minDateMs = todayMidnight.getTime() - 7 * 86_400_000
+  const maxDateMs = todayMidnight.getTime() + 365 * 86_400_000
+  const datePlanMap = new Map<string, StudyDatePlan>()
+  if (Array.isArray(raw.datePlans)) {
+    for (const dp of raw.datePlans) {
+      if (!dp || typeof dp !== 'object' || typeof dp.date !== 'string') continue
+      const key = dp.date.trim()
+      const dt = parseDateKey(key)
+      if (!dt || dt.getTime() < minDateMs || dt.getTime() > maxDateMs) continue
+      if (datePlanMap.has(key)) continue
+      const note = typeof dp.note === 'string' ? dp.note.trim() : ''
+      const tasks = Array.isArray(dp.tasks)
+        ? dp.tasks.filter((t) => t && typeof t === 'object').map((t) => normalizeTask(t))
+        : []
+      if (tasks.length === 0 && !note) continue
+      datePlanMap.set(key, { date: key, note, tasks })
+    }
+  }
+  const datePlans = Array.from(datePlanMap.values()).sort((a, b) => a.date.localeCompare(b.date))
+
   return {
     enabled: Boolean(raw.enabled),
     planName,
@@ -177,6 +289,8 @@ export function normalizeStudyPlan(
     dailyMinutesTarget: clampInt(raw.dailyMinutesTarget, 30, 5, 600),
     weeklySchedule,
     completedTaskKeys,
+    reminder: normalizeReminder(raw.reminder),
+    datePlans,
     updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : today.toISOString(),
   }
 }
@@ -197,9 +311,113 @@ export function toggleTaskInPlan(
   return normalizeStudyPlan({ ...plan, completedTaskKeys: nextKeys, updatedAt: today.toISOString() }, today)
 }
 
-export interface TodayPlanTaskItem extends StudyScheduleTask {
-  completed: boolean
+export function addDateTaskToPlan(
+  plan: StudyPlanConfig,
+  dateStr: string,
+  task: Partial<StudyScheduleTask>,
+  today: Date = new Date()
+): StudyPlanConfig {
+  if (!parseDateKey(dateStr)) throw new Error('日期格式必须为 YYYY-MM-DD')
+  const normalizedTask = normalizeTask(task)
+  const nextDatePlans = [...(plan.datePlans ?? [])]
+  const idx = nextDatePlans.findIndex((dp) => dp.date === dateStr)
+  if (idx >= 0) {
+    nextDatePlans[idx] = {
+      ...nextDatePlans[idx],
+      tasks: [...nextDatePlans[idx].tasks, normalizedTask],
+    }
+  } else {
+    nextDatePlans.push({
+      date: dateStr,
+      note: '',
+      tasks: [normalizedTask],
+    })
+  }
+  return normalizeStudyPlan(
+    { ...plan, enabled: true, datePlans: nextDatePlans, updatedAt: today.toISOString() },
+    today
+  )
 }
+
+export function removeDateTaskFromPlan(
+  plan: StudyPlanConfig,
+  dateStr: string,
+  taskId: string,
+  today: Date = new Date()
+): StudyPlanConfig {
+  if (!parseDateKey(dateStr)) throw new Error('日期格式必须为 YYYY-MM-DD')
+  const tid = taskId.trim()
+  const nextDatePlans: StudyDatePlan[] = []
+  for (const dp of plan.datePlans ?? []) {
+    if (dp.date !== dateStr) {
+      nextDatePlans.push(dp)
+      continue
+    }
+    const remaining = dp.tasks.filter((t) => t.id !== tid)
+    if (remaining.length > 0 || dp.note) {
+      nextDatePlans.push({ ...dp, tasks: remaining })
+    }
+  }
+  const nextKeys = (plan.completedTaskKeys ?? []).filter((k) => k !== `${dateStr}:${tid}`)
+  return normalizeStudyPlan(
+    { ...plan, datePlans: nextDatePlans, completedTaskKeys: nextKeys, updatedAt: today.toISOString() },
+    today
+  )
+}
+
+export function carryOverUnfinishedInPlan(
+  plan: StudyPlanConfig,
+  fromDateStr: string,
+  toDateStr: string,
+  today: Date = new Date()
+): { plan: StudyPlanConfig; addedCount: number } {
+  const fromDt = parseDateKey(fromDateStr)
+  const toDt = parseDateKey(toDateStr)
+  if (!fromDt || !toDt) throw new Error('日期格式必须为 YYYY-MM-DD')
+
+  const fromSummary = getDayPlanSummary(plan, fromDateStr, today)
+  const unfinished = fromSummary.tasks.filter((t) => !t.completed)
+  if (unfinished.length === 0) return { plan: normalizeStudyPlan(plan, today), addedCount: 0 }
+
+  const toSummary = getDayPlanSummary(plan, toDateStr, today)
+  const sig = (t: StudyScheduleTask) =>
+    `${t.title.trim().toLowerCase()}|${(t.deckId ?? '').trim().toLowerCase()}|${t.mode.trim().toLowerCase()}`
+  const existingSigs = new Set(toSummary.tasks.map(sig))
+
+  let current = plan
+  let addedCount = 0
+  for (const task of unfinished) {
+    const s = sig(task)
+    if (existingSigs.has(s)) continue
+    existingSigs.add(s)
+    current = addDateTaskToPlan(
+      current,
+      toDateStr,
+      {
+        title: task.title,
+        timeSlot: task.timeSlot,
+        durationMinutes: task.durationMinutes,
+        deckId: task.deckId ?? null,
+        mode: task.mode,
+        targetCount: task.targetCount,
+        note: task.note ? task.note : `顺延自 ${fromDateStr}`,
+      },
+      today
+    )
+    addedCount++
+  }
+
+  return { plan: current, addedCount }
+}
+
+export interface DayPlanTaskItem extends StudyScheduleTask {
+  completed: boolean
+  source: 'weekly' | 'date'
+  minutesOfDay: number | null
+  isOverdue: boolean
+}
+
+export interface TodayPlanTaskItem extends DayPlanTaskItem {}
 
 export interface TodayPlanSummary {
   date: string
@@ -208,50 +426,95 @@ export interface TodayPlanSummary {
   isRestDay: boolean
   effectiveTargetCount: number
   countdownDays: number | null
-  tasks: TodayPlanTaskItem[]
+  tasks: DayPlanTaskItem[]
   totalTasksCount: number
   completedTasksCount: number
+  unfinishedCount: number
+  overdueCount: number
 }
 
-export function getTodayPlanSummary(plan: StudyPlanConfig, today: Date = new Date()): TodayPlanSummary {
-  const date = getLocalDateKey(today)
-  const dayOfWeek = getIsoDayOfWeek(today)
-  const todayDay = plan.weeklySchedule.find((d) => d.dayOfWeek === dayOfWeek) ?? {
+export function getDayPlanSummary(
+  plan: StudyPlanConfig,
+  targetDateStr: string,
+  now: Date = new Date()
+): TodayPlanSummary {
+  const targetDate = parseDateKey(targetDateStr) ?? now
+  const date = getLocalDateKey(targetDate)
+  const dayOfWeek = getIsoDayOfWeek(targetDate)
+  const weeklyDay = plan.weeklySchedule.find((d) => d.dayOfWeek === dayOfWeek) ?? {
     dayOfWeek,
     isRestDay: false,
     dailyTargetCount: null,
     tasks: [],
   }
-  const effectiveTargetCount = todayDay.isRestDay ? 0 : (todayDay.dailyTargetCount ?? plan.dailyTargetCount)
 
+  const datePlan = (plan.datePlans ?? []).find((dp) => dp.date === date)
+  const mergedRaw: { task: StudyScheduleTask; source: 'weekly' | 'date' }[] = []
+  if (!weeklyDay.isRestDay) {
+    for (const t of weeklyDay.tasks) {
+      mergedRaw.push({ task: t, source: 'weekly' })
+    }
+  }
+  if (datePlan) {
+    for (const t of datePlan.tasks) {
+      mergedRaw.push({ task: t, source: 'date' })
+    }
+  }
+
+  const effectiveTargetCount =
+    weeklyDay.isRestDay && mergedRaw.length === 0
+      ? 0
+      : (weeklyDay.dailyTargetCount ?? plan.dailyTargetCount)
+
+  const todayMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate())
   let countdownDays: number | null = null
   if (plan.targetDate) {
     const targetDt = parseDateKey(plan.targetDate)
     if (targetDt) {
-      const todayMidnight = new Date(today.getFullYear(), today.getMonth(), today.getDate())
       countdownDays = Math.round((targetDt.getTime() - todayMidnight.getTime()) / 86_400_000)
     }
   }
 
+  const isToday = date === getLocalDateKey(now)
+  const nowMinutes = now.getHours() * 60 + now.getMinutes()
   const completedSet = new Set(plan.completedTaskKeys)
-  const tasks: TodayPlanTaskItem[] = [...todayDay.tasks]
-    .sort((a, b) => (a.timeSlot || '99:99').localeCompare(b.timeSlot || '99:99'))
-    .map((t) => ({
-      ...t,
-      completed: completedSet.has(`${date}:${t.id}`),
-    }))
+
+  const tasks: DayPlanTaskItem[] = [...mergedRaw]
+    .sort((a, b) => (a.task.timeSlot || '99:99').localeCompare(b.task.timeSlot || '99:99'))
+    .map(({ task, source }) => {
+      const completed = completedSet.has(`${date}:${task.id}`)
+      const minutesOfDay = parseTimeToMinutes(task.timeSlot)
+      const isOverdue = isToday && !completed && minutesOfDay !== null && nowMinutes >= minutesOfDay
+      return {
+        ...task,
+        completed,
+        source,
+        minutesOfDay,
+        isOverdue,
+      }
+    })
+
+  const completedTasksCount = tasks.filter((t) => t.completed).length
+  const unfinishedCount = tasks.length - completedTasksCount
+  const overdueCount = tasks.filter((t) => t.isOverdue).length
 
   return {
     date,
     dayOfWeek,
     dayLabel: DAY_LABELS[dayOfWeek] ?? '今日',
-    isRestDay: todayDay.isRestDay,
+    isRestDay: weeklyDay.isRestDay,
     effectiveTargetCount,
     countdownDays,
     tasks,
     totalTasksCount: tasks.length,
-    completedTasksCount: tasks.filter((t) => t.completed).length,
+    completedTasksCount,
+    unfinishedCount,
+    overdueCount,
   }
+}
+
+export function getTodayPlanSummary(plan: StudyPlanConfig, today: Date = new Date()): TodayPlanSummary {
+  return getDayPlanSummary(plan, getLocalDateKey(today), today)
 }
 
 export function buildTemplatePlan(

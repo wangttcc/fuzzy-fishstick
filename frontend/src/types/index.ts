@@ -295,6 +295,20 @@ export interface StudyScheduleDay {
   tasks: StudyScheduleTask[]
 }
 
+export interface StudyReminderSettings {
+  enabled: boolean
+  dailySummaryTime: string
+  advanceMinutes: number
+  enableSound: boolean
+  enableDesktopNotification: boolean
+}
+
+export interface StudyDatePlan {
+  date: string
+  note: string
+  tasks: StudyScheduleTask[]
+}
+
 export interface StudyPlanConfig {
   enabled: boolean
   planName: string
@@ -304,6 +318,8 @@ export interface StudyPlanConfig {
   dailyMinutesTarget: number
   weeklySchedule: StudyScheduleDay[]
   completedTaskKeys: string[]
+  reminder: StudyReminderSettings
+  datePlans: StudyDatePlan[]
   updatedAt: string
 }
 

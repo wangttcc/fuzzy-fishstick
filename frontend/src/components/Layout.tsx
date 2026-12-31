@@ -17,6 +17,7 @@ import {
   Bot,
   Menu,
   X,
+  Bell,
 } from 'lucide-react'
 import { App as CapApp } from '@capacitor/app'
 import { Capacitor } from '@capacitor/core'
@@ -26,6 +27,7 @@ import { useImportJob } from '../context/ImportJobContext'
 import { useAgentChat } from '../context/AgentChatContext'
 import { useOptimizeJob } from '../context/OptimizeJobContext'
 import { useStudyRuntime } from '../context/StudyRuntimeContext'
+import { useReminder } from '../context/ReminderContext'
 import { api } from '../api/client'
 import { isDesktopWebView } from '../utils/fullscreen'
 import { getActiveStudySessionId, getStudyReturnTarget, setActiveStudySessionId } from '../utils/studyNav'
@@ -63,6 +65,7 @@ export function Layout() {
   const { busy: agentBusy } = useAgentChat()
   const { batchJob } = useOptimizeJob()
   const { activeSessionId, activeSession } = useStudyRuntime()
+  const { unfinishedCount, overdueCount, openDrawer: openReminderDrawer } = useReminder()
   const [sheetOpen, setSheetOpen] = useState(false)
   const [moreMenuOpen, setMoreMenuOpen] = useState(false)
   const [launchingStudy, setLaunchingStudy] = useState(false)
@@ -254,6 +257,17 @@ export function Layout() {
               >
                 <Icon className="w-4 h-4 shrink-0" />
                 <span className="flex-1 truncate">{label}</span>
+                {to === '/' && unfinishedCount > 0 && (
+                  <span
+                    className="px-1.5 py-0.5 text-[10px] font-extrabold rounded-full shrink-0"
+                    style={{
+                      backgroundColor: overdueCount > 0 ? 'var(--danger-soft)' : 'var(--accent-soft)',
+                      color: overdueCount > 0 ? 'var(--danger)' : 'var(--accent)',
+                    }}
+                  >
+                    {unfinishedCount}
+                  </span>
+                )}
                 {to === '/agent' && agentBusy && (
                   <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" style={{ color: 'var(--accent)' }} />
                 )}
@@ -364,6 +378,30 @@ export function Layout() {
 
           <button
             type="button"
+            onClick={openReminderDrawer}
+            className="dt-btn-secondary w-full py-1.5 px-2.5 text-xs inline-flex items-center justify-center gap-1.5 relative"
+            title="查看今日未学提醒与明日预告"
+          >
+            <Bell
+              className={`w-3.5 h-3.5 ${overdueCount > 0 ? 'animate-pulse' : ''}`}
+              style={{ color: overdueCount > 0 ? 'var(--danger)' : 'var(--accent)' }}
+            />
+            <span>日程提醒</span>
+            {unfinishedCount > 0 && (
+              <span
+                className="px-1.5 py-0.2 text-[10px] font-extrabold rounded-full"
+                style={{
+                  backgroundColor: overdueCount > 0 ? 'var(--danger)' : 'var(--accent)',
+                  color: '#fff',
+                }}
+              >
+                {unfinishedCount}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
             onClick={cycleFont}
             className="dt-btn-secondary w-full py-1.5 px-2.5 text-xs inline-flex items-center justify-center gap-1.5"
             title="点击循环切换字体"
@@ -411,8 +449,31 @@ export function Layout() {
           </div>
         </NavLink>
 
-        {/* Right controls: Companion Pill + More Menu */}
+        {/* Right controls: Reminder Bell + Companion Pill + More Menu */}
         <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={openReminderDrawer}
+            className="dt-btn-secondary p-1.5 inline-flex items-center justify-center shrink-0 relative"
+            aria-label="打开日程提醒中心"
+            title="日程提醒中心"
+          >
+            <Bell
+              className={`w-4 h-4 ${overdueCount > 0 ? 'animate-pulse' : ''}`}
+              style={{ color: overdueCount > 0 ? 'var(--danger)' : 'var(--accent)' }}
+            />
+            {unfinishedCount > 0 && (
+              <span
+                className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 text-[9px] font-extrabold rounded-full flex items-center justify-center"
+                style={{
+                  backgroundColor: overdueCount > 0 ? 'var(--danger)' : 'var(--accent)',
+                  color: '#fff',
+                }}
+              >
+                {unfinishedCount}
+              </span>
+            )}
+          </button>
           <button
             type="button"
             onClick={() => setSheetOpen(true)}

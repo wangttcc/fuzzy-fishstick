@@ -110,19 +110,32 @@ public sealed class GetStudyOverviewTool(DTeacherDbContext db) : IAgentTool
         if (plan.Enabled)
         {
             var todayDate = DateOnly.FromDateTime(todayLocal);
+            var tomorrowDate = todayDate.AddDays(1);
             var summary = StudyPlanHelper.BuildTodaySummary(plan, todayDate);
-            var todayDay = plan.WeeklySchedule.FirstOrDefault(d => d.DayOfWeek == summary.DayOfWeek);
+            var (_, todayEffective) = StudyPlanHelper.GetEffectiveTasksForDate(plan, todayDate);
+            var (_, tomorrowEffective) = StudyPlanHelper.GetEffectiveTasksForDate(plan, tomorrowDate);
             var completedSet = plan.CompletedTaskKeys.ToHashSet(StringComparer.Ordinal);
-            var todayTasks = (todayDay?.Tasks ?? []).Select(t => new
+            var todayTasks = todayEffective.Select(x => new
             {
-                t.Id,
-                t.Title,
-                t.TimeSlot,
-                t.DurationMinutes,
-                t.DeckId,
-                t.Mode,
-                t.TargetCount,
-                completed = completedSet.Contains($"{summary.Date}:{t.Id}")
+                x.Task.Id,
+                x.Task.Title,
+                x.Task.TimeSlot,
+                x.Task.DurationMinutes,
+                x.Task.DeckId,
+                x.Task.Mode,
+                x.Task.TargetCount,
+                x.Source,
+                completed = completedSet.Contains($"{summary.Date}:{x.Task.Id}")
+            }).ToList();
+
+            var tomorrowTasks = tomorrowEffective.Select(x => new
+            {
+                x.Task.Id,
+                x.Task.Title,
+                x.Task.TimeSlot,
+                x.Task.Mode,
+                x.Task.TargetCount,
+                x.Source
             }).ToList();
 
             studyPlanSummary = new
@@ -135,7 +148,8 @@ public sealed class GetStudyOverviewTool(DTeacherDbContext db) : IAgentTool
                 summary.EffectiveTargetCount,
                 summary.TotalTasksCount,
                 summary.CompletedTasksCount,
-                todayTasks
+                todayTasks,
+                tomorrowTasks
             };
         }
 

@@ -10,6 +10,16 @@ public sealed record TogglePlanTaskRequest(
     bool Completed
 );
 
+public sealed record AddDateTaskRequest(
+    string Date,
+    StudyScheduleTask Task
+);
+
+public sealed record CarryOverTasksRequest(
+    string FromDate,
+    string ToDate
+);
+
 public static class PlanEndpoints
 {
     public const string StudyPlanKey = "study_plan";
@@ -62,6 +72,78 @@ public static class PlanEndpoints
 
             await SavePlanAsync(db, updated, now, ct);
             return Results.Ok(updated);
+        });
+
+        api.MapPost("/plan/date-tasks", async (
+            AddDateTaskRequest req,
+            DTeacherDbContext db,
+            CancellationToken ct) =>
+        {
+            var now = DateTimeOffset.UtcNow;
+            var todayLocal = DateOnly.FromDateTime(DateTimeOffset.Now.Date);
+            var current = await LoadPlanAsync(db, ct);
+
+            StudyPlanConfig updated;
+            try
+            {
+                updated = StudyPlanHelper.AddDateTask(current, req.Date, req.Task, todayLocal, now);
+            }
+            catch (ArgumentException ex)
+            {
+                return Results.BadRequest(new { error = ex.Message });
+            }
+
+            await SavePlanAsync(db, updated, now, ct);
+            return Results.Ok(updated);
+        });
+
+        api.MapDelete("/plan/date-tasks/{date}/{taskId}", async (
+            string date,
+            string taskId,
+            DTeacherDbContext db,
+            CancellationToken ct) =>
+        {
+            var now = DateTimeOffset.UtcNow;
+            var todayLocal = DateOnly.FromDateTime(DateTimeOffset.Now.Date);
+            var current = await LoadPlanAsync(db, ct);
+
+            StudyPlanConfig updated;
+            try
+            {
+                updated = StudyPlanHelper.RemoveDateTask(current, date, taskId, todayLocal, now);
+            }
+            catch (ArgumentException ex)
+            {
+                return Results.BadRequest(new { error = ex.Message });
+            }
+
+            await SavePlanAsync(db, updated, now, ct);
+            return Results.Ok(updated);
+        });
+
+        api.MapPost("/plan/carry-over", async (
+            CarryOverTasksRequest req,
+            DTeacherDbContext db,
+            CancellationToken ct) =>
+        {
+            var now = DateTimeOffset.UtcNow;
+            var todayLocal = DateOnly.FromDateTime(DateTimeOffset.Now.Date);
+            var current = await LoadPlanAsync(db, ct);
+
+            StudyPlanConfig updated;
+            int addedCount;
+            try
+            {
+                (updated, addedCount) = StudyPlanHelper.CarryOverUnfinishedTasks(
+                    current, req.FromDate, req.ToDate, todayLocal, now);
+            }
+            catch (ArgumentException ex)
+            {
+                return Results.BadRequest(new { error = ex.Message });
+            }
+
+            await SavePlanAsync(db, updated, now, ct);
+            return Results.Ok(new { plan = updated, addedCount });
         });
     }
 

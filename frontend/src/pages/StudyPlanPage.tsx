@@ -14,19 +14,26 @@ import {
   ArrowDown,
   Pencil,
   X,
+  Bell,
 } from 'lucide-react'
 import { api } from '../api/client'
 import type { DeckSummary, StudyPlanConfig, StudyPlanMode, StudyScheduleTask } from '../types'
 import {
   DAY_LABELS,
+  DEFAULT_REMINDER_SETTINGS,
   PLAN_MODE_OPTIONS,
   buildTemplatePlan,
   createDefaultStudyPlan,
+  getDateKeyWithOffset,
+  getDayPlanSummary,
   getIsoDayOfWeek,
+  getLocalDateKey,
   getModeLabel,
   getTodayPlanSummary,
+  notifyStudyPlanUpdated,
 } from '../utils/studyPlan'
 import { useCompanion } from '../context/CompanionContext'
+import { useReminder } from '../context/ReminderContext'
 
 interface TaskDraft {
   id?: string
@@ -54,6 +61,7 @@ function emptyTaskDraft(): TaskDraft {
 export function StudyPlanPage() {
   const navigate = useNavigate()
   const { setDailyGoal } = useCompanion()
+  const { triggerTestReminder } = useReminder()
   const [plan, setPlan] = useState<StudyPlanConfig>(createDefaultStudyPlan)
   const [decks, setDecks] = useState<DeckSummary[]>([])
   const [loading, setLoading] = useState(true)
@@ -62,10 +70,20 @@ export function StudyPlanPage() {
   const [selectedDay, setSelectedDay] = useState<number>(() => getIsoDayOfWeek())
   const [taskDraft, setTaskDraft] = useState<TaskDraft>(emptyTaskDraft)
   const [editingTaskId, setEditingTaskId] = useState<string | null>(null)
+  const [specificDate, setSpecificDate] = useState<string>(() => getDateKeyWithOffset(1))
+  const [dateTaskTitle, setDateTaskTitle] = useState('')
+  const [dateTaskTime, setDateTaskTime] = useState('')
+  const [dateTaskDeckId, setDateTaskDeckId] = useState('')
+  const [dateTaskMode, setDateTaskMode] = useState<StudyPlanMode>('Daily')
+  const [dateTaskCount, setDateTaskCount] = useState('10')
+  const [dateTaskBusy, setDateTaskBusy] = useState(false)
   const [savedMsg, setSavedMsg] = useState('')
   const [error, setError] = useState('')
 
   const todayIso = useMemo(() => getIsoDayOfWeek(), [])
+  const todayKey = useMemo(() => getLocalDateKey(), [])
+  const tomorrowKey = useMemo(() => getDateKeyWithOffset(1), [])
+  const dayAfterKey = useMemo(() => getDateKeyWithOffset(2), [])
 
   useEffect(() => {
     Promise.all([api.getStudyPlan(), api.getDecks()])
@@ -216,6 +234,7 @@ export function StudyPlanPage() {
       const saved = await api.saveStudyPlan(plan)
       setPlan(saved)
       setDirty(false)
+      notifyStudyPlanUpdated()
       if (saved.enabled) {
         const nextSummary = getTodayPlanSummary(saved)
         if (!nextSummary.isRestDay && nextSummary.effectiveTargetCount > 0) {
@@ -230,6 +249,60 @@ export function StudyPlanPage() {
       setSaving(false)
     }
   }
+
+  async function handleAddSpecificDateTask() {
+    const title = dateTaskTitle.trim()
+    if (!title) {
+      setError('请填写指定日期任务名称')
+      return
+    }
+    try {
+      setDateTaskBusy(true)
+      setError('')
+      const updated = await api.addStudyPlanDateTask({
+        date: specificDate,
+        task: {
+          title,
+          timeSlot: dateTaskTime.trim(),
+          durationMinutes: 20,
+          deckId: dateTaskDeckId || null,
+          mode: dateTaskMode,
+          targetCount: Math.min(200, Math.max(1, Math.round(Number(dateTaskCount) || 10))),
+          note: '',
+        },
+      })
+      setPlan(updated)
+      notifyStudyPlanUpdated()
+      setDateTaskTitle('')
+      setDateTaskTime('')
+      setSavedMsg(`已添加到 ${specificDate} 学习日程`)
+      window.setTimeout(() => setSavedMsg(''), 2500)
+    } catch (e: any) {
+      setError(e?.message ?? '添加指定日期任务失败')
+    } finally {
+      setDateTaskBusy(false)
+    }
+  }
+
+  async function handleRemoveSpecificDateTask(taskId: string) {
+    try {
+      setDateTaskBusy(true)
+      setError('')
+      const updated = await api.removeStudyPlanDateTask(specificDate, taskId)
+      setPlan(updated)
+      notifyStudyPlanUpdated()
+    } catch (e: any) {
+      setError(e?.message ?? '删除任务失败')
+    } finally {
+      setDateTaskBusy(false)
+    }
+  }
+
+  const reminderCfg = plan.reminder ?? DEFAULT_REMINDER_SETTINGS
+  const specificDateSummary = useMemo(
+    () => getDayPlanSummary(plan, specificDate),
+    [plan, specificDate]
+  )
 
   if (loading) {
     return (
@@ -744,6 +817,260 @@ export function StudyPlanPage() {
             {editingTaskId ? '更新此任务' : '添加到当天日程'}
           </button>
         </div>
+      </div>
+
+      {/* Reminder Settings */}
+      <div className="dt-panel p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Bell className="w-4 h-4" style={{ color: 'var(--accent)' }} />
+            <h2 className="font-bold text-sm md:text-base dt-heading">日程提醒设置</h2>
+          </div>
+          <button
+            type="button"
+            onClick={triggerTestReminder}
+            className="dt-btn-secondary inline-flex items-center gap-1 px-3 py-1.5 text-xs font-bold"
+          >
+            <Bell className="w-3.5 h-3.5" />
+            发送测试提醒
+          </button>
+        </div>
+
+        <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+          <label className="inline-flex items-center gap-2 font-semibold cursor-pointer">
+            <input
+              type="checkbox"
+              checked={reminderCfg.enabled}
+              onChange={(e) =>
+                patchPlan((prev) => ({
+                  ...prev,
+                  reminder: { ...(prev.reminder ?? DEFAULT_REMINDER_SETTINGS), enabled: e.target.checked },
+                }))
+              }
+              className="accent-current w-4 h-4"
+            />
+            开启日程与未学提醒
+          </label>
+
+          <label className="inline-flex items-center gap-2 font-semibold cursor-pointer">
+            <input
+              type="checkbox"
+              checked={reminderCfg.enableSound}
+              onChange={(e) =>
+                patchPlan((prev) => ({
+                  ...prev,
+                  reminder: { ...(prev.reminder ?? DEFAULT_REMINDER_SETTINGS), enableSound: e.target.checked },
+                }))
+              }
+              className="accent-current w-4 h-4"
+            />
+            播放轻提示音
+          </label>
+
+          <label className="inline-flex items-center gap-2 font-semibold cursor-pointer">
+            <input
+              type="checkbox"
+              checked={reminderCfg.enableDesktopNotification}
+              onChange={(e) =>
+                patchPlan((prev) => ({
+                  ...prev,
+                  reminder: {
+                    ...(prev.reminder ?? DEFAULT_REMINDER_SETTINGS),
+                    enableDesktopNotification: e.target.checked,
+                  },
+                }))
+              }
+              className="accent-current w-4 h-4"
+            />
+            系统桌面通知
+          </label>
+
+          <div />
+
+          <label className="space-y-1 sm:col-span-2">
+            <span style={{ color: 'var(--text-secondary)' }}>每日未完成汇总提醒时间</span>
+            <input
+              type="time"
+              value={reminderCfg.dailySummaryTime}
+              onChange={(e) =>
+                patchPlan((prev) => ({
+                  ...prev,
+                  reminder: {
+                    ...(prev.reminder ?? DEFAULT_REMINDER_SETTINGS),
+                    dailySummaryTime: e.target.value,
+                  },
+                }))
+              }
+              className="dt-input w-full px-3 py-1.5"
+            />
+          </label>
+
+          <label className="space-y-1 sm:col-span-2">
+            <span style={{ color: 'var(--text-secondary)' }}>任务提前提醒</span>
+            <select
+              value={reminderCfg.advanceMinutes}
+              onChange={(e) =>
+                patchPlan((prev) => ({
+                  ...prev,
+                  reminder: {
+                    ...(prev.reminder ?? DEFAULT_REMINDER_SETTINGS),
+                    advanceMinutes: Number(e.target.value) || 0,
+                  },
+                }))
+              }
+              className="dt-input w-full px-2.5 py-1.5"
+            >
+              <option value={0}>到点准时提醒</option>
+              <option value={5}>提前 5 分钟</option>
+              <option value={10}>提前 10 分钟</option>
+              <option value={15}>提前 15 分钟</option>
+              <option value={30}>提前 30 分钟</option>
+            </select>
+          </label>
+        </div>
+        <p className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+          注：修改提醒设置后请点击右上角「保存计划」生效。软件运行期间会按上述时间自动检查今日未学任务并弹出提醒卡片。
+        </p>
+      </div>
+
+      {/* Specific Date Planning (Today / Tomorrow / Day After / Custom) */}
+      <div className="dt-panel p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="font-bold text-sm md:text-base dt-heading">近期指定日期规划（含明日计划）</h2>
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+            {[
+              { label: '今天', key: todayKey },
+              { label: '明天', key: tomorrowKey },
+              { label: '后天', key: dayAfterKey },
+            ].map((item) => (
+              <button
+                key={item.key}
+                type="button"
+                onClick={() => setSpecificDate(item.key)}
+                className="px-2.5 py-1 font-bold cursor-pointer"
+                style={{
+                  backgroundColor: specificDate === item.key ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                  border: specificDate === item.key ? '1.5px solid var(--accent)' : '1.5px solid var(--border-color)',
+                  borderRadius: 'var(--radius-btn)',
+                }}
+              >
+                {item.label}
+              </button>
+            ))}
+            <input
+              type="date"
+              value={specificDate}
+              onChange={(e) => e.target.value && setSpecificDate(e.target.value)}
+              className="dt-input px-2 py-1 text-xs"
+            />
+          </div>
+        </div>
+
+        <div className="space-y-2">
+          {specificDateSummary.tasks.length === 0 ? (
+            <div className="dt-panel-alt p-3.5 text-xs" style={{ color: 'var(--text-secondary)' }}>
+              {specificDate}（{specificDateSummary.dayLabel}）暂无任何任务，在下方可直接添加该日专属任务。
+            </div>
+          ) : (
+            specificDateSummary.tasks.map((task) => (
+              <div
+                key={`${task.source}-${task.id}`}
+                className="dt-panel-alt p-3 flex items-center justify-between gap-2 text-xs"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {task.timeSlot && <span className="font-mono font-bold">{task.timeSlot}</span>}
+                    <span className="font-bold text-sm">{task.title}</span>
+                    <span
+                      className="px-1.5 py-0.5 text-[10px] font-semibold"
+                      style={{
+                        backgroundColor: 'var(--bg-surface)',
+                        color: 'var(--text-secondary)',
+                        border: '1px solid var(--border-color)',
+                        borderRadius: 'var(--radius-btn)',
+                      }}
+                    >
+                      {task.source === 'date' ? '专属规划' : '每周固定'}
+                    </span>
+                  </div>
+                  <div className="text-[11px] mt-0.5" style={{ color: 'var(--text-secondary)' }}>
+                    {task.deckId ? (deckNameMap.get(task.deckId) ?? '已删除卡组') : '全部卡组'} · {getModeLabel(task.mode)} · {task.targetCount} 题
+                  </div>
+                </div>
+                {task.source === 'date' && (
+                  <button
+                    type="button"
+                    disabled={dateTaskBusy}
+                    onClick={() => void handleRemoveSpecificDateTask(task.id)}
+                    className="dt-btn-secondary p-1.5"
+                    style={{ color: 'var(--danger)' }}
+                    title="删除该日专属任务"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            ))
+          )}
+        </div>
+
+        <div className="grid sm:grid-cols-2 lg:grid-cols-5 gap-2 text-xs">
+          <input
+            value={dateTaskTitle}
+            onChange={(e) => setDateTaskTitle(e.target.value)}
+            placeholder={`为 ${specificDate} 添加专属任务`}
+            className="dt-input sm:col-span-2 px-3 py-1.5"
+          />
+          <input
+            type="time"
+            value={dateTaskTime}
+            onChange={(e) => setDateTaskTime(e.target.value)}
+            className="dt-input px-2 py-1.5"
+          />
+          <select
+            value={dateTaskDeckId}
+            onChange={(e) => setDateTaskDeckId(e.target.value)}
+            className="dt-input px-2 py-1.5"
+          >
+            <option value="">全部卡组</option>
+            {decks.map((d) => (
+              <option key={d.id} value={d.id}>
+                {d.name}
+              </option>
+            ))}
+          </select>
+          <div className="flex gap-1.5">
+            <select
+              value={dateTaskMode}
+              onChange={(e) => setDateTaskMode(e.target.value as StudyPlanMode)}
+              className="dt-input flex-1 min-w-0 px-1.5 py-1.5"
+            >
+              {PLAN_MODE_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+            <input
+              type="number"
+              min={1}
+              max={200}
+              value={dateTaskCount}
+              onChange={(e) => setDateTaskCount(e.target.value)}
+              className="dt-input w-14 px-1.5 py-1.5"
+              title="目标题数"
+            />
+          </div>
+        </div>
+        <button
+          type="button"
+          disabled={dateTaskBusy}
+          onClick={() => void handleAddSpecificDateTask()}
+          className="dt-btn-primary inline-flex items-center gap-1 px-3.5 py-1.5 text-xs font-bold"
+        >
+          <Plus className="w-3.5 h-3.5" />
+          添加到 {specificDate}
+        </button>
       </div>
 
       {/* Weekly overview grid */}

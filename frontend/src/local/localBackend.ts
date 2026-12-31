@@ -18,8 +18,15 @@ import type {
   SettingsResponse,
   StatsOverview,
   StudyPlanConfig,
+  StudyScheduleTask,
 } from '../types'
-import { normalizeStudyPlan, toggleTaskInPlan } from '../utils/studyPlan'
+import {
+  addDateTaskToPlan,
+  carryOverUnfinishedInPlan,
+  normalizeStudyPlan,
+  removeDateTaskFromPlan,
+  toggleTaskInPlan,
+} from '../utils/studyPlan'
 import { getRuntimeConfig, updateStandaloneAiConfig } from '../api/runtimeConfig'
 import { createInitialMemoryState, formatInterval, previewIntervals, reviewMemory } from './fsrs'
 import { evaluateMistakeStatus } from './mistakePolicy'
@@ -603,6 +610,30 @@ export const localBackend = {
     const updated = toggleTaskInPlan(current, body.date, body.taskId, body.completed, new Date())
     await saveStudyPlanRaw(updated)
     return updated
+  },
+
+  async addStudyPlanDateTask(body: { date: string; task: Partial<StudyScheduleTask> }): Promise<StudyPlanConfig> {
+    const current = await localBackend.getStudyPlan()
+    const updated = addDateTaskToPlan(current, body.date, body.task, new Date())
+    await saveStudyPlanRaw(updated)
+    return updated
+  },
+
+  async removeStudyPlanDateTask(date: string, taskId: string): Promise<StudyPlanConfig> {
+    const current = await localBackend.getStudyPlan()
+    const updated = removeDateTaskFromPlan(current, date, taskId, new Date())
+    await saveStudyPlanRaw(updated)
+    return updated
+  },
+
+  async carryOverStudyPlanTasks(body: {
+    fromDate: string
+    toDate: string
+  }): Promise<{ plan: StudyPlanConfig; addedCount: number }> {
+    const current = await localBackend.getStudyPlan()
+    const res = carryOverUnfinishedInPlan(current, body.fromDate, body.toDate, new Date())
+    await saveStudyPlanRaw(res.plan)
+    return res
   },
 
   async getItems(params?: { deckId?: string; keyword?: string; tag?: string; pageSize?: number }) {

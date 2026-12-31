@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import {
   Flame,
   Clock,
@@ -12,14 +12,27 @@ import {
   Upload,
   CalendarDays,
   Check,
+  Plus,
+  Trash2,
+  ArrowRight,
+  Bell,
 } from 'lucide-react'
 import { api } from '../api/client'
-import type { DeckSummary, StatsOverview, StudyPlanConfig } from '../types'
-import { getModeLabel, getTodayPlanSummary, type TodayPlanTaskItem } from '../utils/studyPlan'
+import type { DeckSummary, StatsOverview, StudyPlanConfig, StudyPlanMode } from '../types'
+import {
+  PLAN_MODE_OPTIONS,
+  getDateKeyWithOffset,
+  getDayPlanSummary,
+  getLocalDateKey,
+  getModeLabel,
+  notifyStudyPlanUpdated,
+  type DayPlanTaskItem,
+} from '../utils/studyPlan'
 import { Heatmap } from '../components/Heatmap'
 import { WhaleProgressBar } from '../components/WhaleProgressBar'
 import { useCompanion } from '../context/CompanionContext'
 import { useStudyRuntime } from '../context/StudyRuntimeContext'
+import { useReminder } from '../context/ReminderContext'
 import { saveStudyReturnTarget, setActiveStudySessionId } from '../utils/studyNav'
 
 const moduleLabel: Record<string, string> = {
@@ -32,14 +45,34 @@ const moduleLabel: Record<string, string> = {
 
 export function DashboardPage() {
   const navigate = useNavigate()
+  const [searchParams, setSearchParams] = useSearchParams()
   const { setTodayCompleted, setDailyGoal, dailyGoal } = useCompanion()
   const { activeSession, refreshActiveSession, abandonActiveSession } = useStudyRuntime()
+  const { openDrawer: openReminderDrawer } = useReminder()
   const [overview, setOverview] = useState<StatsOverview | null>(null)
   const [decks, setDecks] = useState<DeckSummary[]>([])
   const [plan, setPlan] = useState<StudyPlanConfig | null>(null)
   const [togglingTaskId, setTogglingTaskId] = useState<string | null>(null)
+  const [planTab, setPlanTab] = useState<'today' | 'tomorrow'>(() =>
+    searchParams.get('tab') === 'tomorrow' ? 'tomorrow' : 'today'
+  )
+  const [showAddTodayForm, setShowAddTodayForm] = useState(false)
+  const [quickTitle, setQuickTitle] = useState('')
+  const [quickTime, setQuickTime] = useState('')
+  const [quickDeckId, setQuickDeckId] = useState('')
+  const [quickMode, setQuickMode] = useState<StudyPlanMode>('Daily')
+  const [quickCount, setQuickCount] = useState('10')
+  const [quickNote, setQuickNote] = useState('')
+  const [planActionMsg, setPlanActionMsg] = useState('')
+  const [planBusy, setPlanBusy] = useState(false)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+
+  useEffect(() => {
+    if (searchParams.get('tab') === 'tomorrow') {
+      setPlanTab('tomorrow')
+    }
+  }, [searchParams])
 
   useEffect(() => {
     void refreshActiveSession()
@@ -55,7 +88,7 @@ export function DashboardPage() {
         setPlan(pl)
         setTodayCompleted(ov.completedToday)
         if (pl?.enabled) {
-          const summary = getTodayPlanSummary(pl)
+          const summary = getDayPlanSummary(pl, getLocalDateKey())
           if (!summary.isRestDay && summary.effectiveTargetCount > 0) {
             setDailyGoal(summary.effectiveTargetCount)
             return
@@ -67,7 +100,10 @@ export function DashboardPage() {
   }, [setTodayCompleted, setDailyGoal, refreshActiveSession])
 
   const deckNameMap = useMemo(() => new Map(decks.map((d) => [d.id, d.name])), [decks])
-  const todayPlan = useMemo(() => (plan ? getTodayPlanSummary(plan) : null), [plan])
+  const todayKey = getLocalDateKey()
+  const tomorrowKey = getDateKeyWithOffset(1)
+  const todayPlan = useMemo(() => (plan ? getDayPlanSummary(plan, todayKey) : null), [plan, todayKey])
+  const tomorrowPlan = useMemo(() => (plan ? getDayPlanSummary(plan, tomorrowKey) : null), [plan, tomorrowKey])
 
   function resumeSession(id: string) {
     const returnState = { returnTo: '/', returnLabel: '返回学习计划' }
@@ -114,7 +150,7 @@ export function DashboardPage() {
     }
   }
 
-  async function handleTogglePlanTask(task: TodayPlanTaskItem) {
+  async function handleTogglePlanTask(task: DayPlanTaskItem) {
     if (!plan || !todayPlan || togglingTaskId) return
     try {
       setTogglingTaskId(task.id)
@@ -125,6 +161,7 @@ export function DashboardPage() {
         completed: !task.completed,
       })
       setPlan(updated)
+      notifyStudyPlanUpdated()
     } catch (e: any) {
       setError(e?.message ?? '更新任务状态失败')
     } finally {
@@ -132,7 +169,79 @@ export function DashboardPage() {
     }
   }
 
-  async function handleRunPlanTask(task: TodayPlanTaskItem) {
+  async function handleAddQuickDateTask(targetDate: string) {
+    const title = quickTitle.trim()
+    if (!title) {
+      setError('请输入任务名称')
+      return
+    }
+    try {
+      setPlanBusy(true)
+      setError('')
+      setPlanActionMsg('')
+      const updated = await api.addStudyPlanDateTask({
+        date: targetDate,
+        task: {
+          title,
+          timeSlot: quickTime.trim(),
+          durationMinutes: 20,
+          deckId: quickDeckId || null,
+          mode: quickMode,
+          targetCount: Math.min(200, Math.max(1, Math.round(Number(quickCount) || 10))),
+          note: quickNote.trim(),
+        },
+      })
+      setPlan(updated)
+      notifyStudyPlanUpdated()
+      setQuickTitle('')
+      setQuickTime('')
+      setQuickNote('')
+      if (targetDate === todayKey) setShowAddTodayForm(false)
+      setPlanActionMsg(targetDate === tomorrowKey ? '已添加到明日学习计划' : '已添加到今日待学任务')
+      window.setTimeout(() => setPlanActionMsg(''), 2500)
+    } catch (e: any) {
+      setError(e?.message ?? '添加任务失败')
+    } finally {
+      setPlanBusy(false)
+    }
+  }
+
+  async function handleRemoveDateTask(targetDate: string, taskId: string) {
+    try {
+      setPlanBusy(true)
+      setError('')
+      const updated = await api.removeStudyPlanDateTask(targetDate, taskId)
+      setPlan(updated)
+      notifyStudyPlanUpdated()
+    } catch (e: any) {
+      setError(e?.message ?? '删除任务失败')
+    } finally {
+      setPlanBusy(false)
+    }
+  }
+
+  async function handleCarryOverToTomorrow() {
+    try {
+      setPlanBusy(true)
+      setError('')
+      setPlanActionMsg('')
+      const res = await api.carryOverStudyPlanTasks({ fromDate: todayKey, toDate: tomorrowKey })
+      setPlan(res.plan)
+      notifyStudyPlanUpdated()
+      setPlanActionMsg(
+        res.addedCount > 0
+          ? `已顺延 ${res.addedCount} 项未完成任务到明天`
+          : '今日未完成任务均已在明日计划中（无需重复顺延）'
+      )
+      window.setTimeout(() => setPlanActionMsg(''), 3000)
+    } catch (e: any) {
+      setError(e?.message ?? '顺延任务失败')
+    } finally {
+      setPlanBusy(false)
+    }
+  }
+
+  async function handleRunPlanTask(task: DayPlanTaskItem) {
     if (task.mode === 'Review') {
       const target = task.deckId ? `/review?deckId=${encodeURIComponent(task.deckId)}` : '/review'
       navigate(target, { state: { returnTo: '/', returnLabel: '返回学习计划' } })
@@ -296,86 +405,370 @@ export function DashboardPage() {
         ))}
       </div>
 
-      {/* Today Schedule Panel */}
-      {plan?.enabled && todayPlan ? (
-        <div className="dt-panel p-4 md:p-5 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <CalendarDays className="w-4 h-4" style={{ color: 'var(--accent)' }} />
-              <h2 className="text-base font-extrabold dt-heading">
-                今日日程安排（{todayPlan.dayLabel}）
-              </h2>
-              {!todayPlan.isRestDay && todayPlan.totalTasksCount > 0 && (
-                <span className="text-xs font-semibold" style={{ color: 'var(--text-secondary)' }}>
-                  已完成 {todayPlan.completedTasksCount}/{todayPlan.totalTasksCount}
-                </span>
-              )}
-            </div>
+      {/* Today / Tomorrow Schedule Panel */}
+      <div className="dt-panel p-4 md:p-5 space-y-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
-              onClick={() => navigate('/plan')}
-              className="text-xs font-semibold cursor-pointer dt-underline-hover"
-              style={{ color: 'var(--accent)' }}
+              onClick={() => {
+                setPlanTab('today')
+                if (searchParams.get('tab')) setSearchParams({})
+              }}
+              className="px-3 py-1.5 text-xs font-extrabold cursor-pointer transition inline-flex items-center gap-1.5"
+              style={{
+                backgroundColor: planTab === 'today' ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                border: planTab === 'today' ? '2px solid var(--accent)' : '1.5px solid var(--border-color)',
+                borderRadius: 'var(--radius-btn)',
+              }}
             >
-              编辑日程 →
+              <CalendarDays className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
+              今日待学
+              {plan?.enabled && todayPlan && todayPlan.unfinishedCount > 0 && (
+                <span
+                  className="px-1.5 py-0.2 text-[10px] rounded-full"
+                  style={{
+                    backgroundColor: todayPlan.overdueCount > 0 ? 'var(--danger)' : 'var(--accent)',
+                    color: '#fff',
+                  }}
+                >
+                  {todayPlan.unfinishedCount}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setPlanTab('tomorrow')
+                setSearchParams({ tab: 'tomorrow' })
+              }}
+              className="px-3 py-1.5 text-xs font-extrabold cursor-pointer transition inline-flex items-center gap-1.5"
+              style={{
+                backgroundColor: planTab === 'tomorrow' ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                border: planTab === 'tomorrow' ? '2px solid var(--accent)' : '1.5px solid var(--border-color)',
+                borderRadius: 'var(--radius-btn)',
+              }}
+            >
+              规划明天（{tomorrowKey.slice(5)} {tomorrowPlan?.dayLabel ?? ''}）
+              {tomorrowPlan && tomorrowPlan.totalTasksCount > 0 && (
+                <span className="text-[10px]" style={{ color: 'var(--text-secondary)' }}>
+                  ({tomorrowPlan.totalTasksCount})
+                </span>
+              )}
             </button>
           </div>
 
-          {plan.goalTitle && (
-            <div className="text-xs" style={{ color: 'var(--text-secondary)' }}>
-              当前目标：<b style={{ color: 'var(--text-primary)' }}>{plan.goalTitle}</b>
-            </div>
-          )}
+          <div className="flex items-center gap-2 text-xs">
+            <button
+              type="button"
+              onClick={openReminderDrawer}
+              className="inline-flex items-center gap-1 font-semibold cursor-pointer"
+              style={{ color: 'var(--text-secondary)' }}
+            >
+              <Bell className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
+              提醒中心
+            </button>
+            <button
+              type="button"
+              onClick={() => navigate('/plan')}
+              className="font-semibold cursor-pointer dt-underline-hover"
+              style={{ color: 'var(--accent)' }}
+            >
+              完整日程 →
+            </button>
+          </div>
+        </div>
 
-          {todayPlan.isRestDay ? (
-            <div className="dt-panel-alt p-4 text-xs flex flex-wrap items-center justify-between gap-2">
-              <span style={{ color: 'var(--text-secondary)' }}>
-                今天设为休息日，好好放松恢复精力；如果想加练，也可以直接点击上方「开始每日抽查」或「自由复习」。
-              </span>
-              <button
-                type="button"
-                onClick={() => navigate('/plan')}
-                className="dt-btn-secondary px-3 py-1 text-xs"
+        {planActionMsg && (
+          <div
+            className="px-3 py-2 text-xs font-semibold"
+            style={{
+              backgroundColor: 'var(--success-soft)',
+              color: 'var(--success)',
+              border: '1.5px solid var(--border-color)',
+              borderRadius: 'var(--radius-btn)',
+            }}
+          >
+            {planActionMsg}
+          </div>
+        )}
+
+        {planTab === 'today' ? (
+          <div className="space-y-3">
+            {plan?.enabled && todayPlan && todayPlan.overdueCount > 0 && (
+              <div
+                className="px-3 py-2 text-xs font-semibold flex flex-wrap items-center justify-between gap-2"
+                style={{
+                  backgroundColor: 'var(--danger-soft)',
+                  color: 'var(--danger)',
+                  border: '1.5px solid var(--border-color)',
+                  borderRadius: 'var(--radius-btn)',
+                }}
               >
-                调整日程
-              </button>
-            </div>
-          ) : todayPlan.tasks.length === 0 ? (
-            <div className="dt-panel-alt p-4 text-xs flex flex-wrap items-center justify-between gap-2">
-              <span style={{ color: 'var(--text-secondary)' }}>
-                今天还没有编排具体任务，按 FSRS 默认队列自由推进即可。
-              </span>
-              <button
-                type="button"
-                onClick={() => navigate('/plan')}
-                className="dt-btn-secondary px-3 py-1 text-xs"
-              >
-                添加今日任务
-              </button>
-            </div>
-          ) : (
-            <div className="space-y-2">
-              {todayPlan.tasks.map((task) => (
-                <div
-                  key={task.id}
-                  className="dt-panel-alt p-3 flex flex-wrap items-center justify-between gap-3 text-xs"
-                  style={{ opacity: task.completed ? 0.72 : 1 }}
+                <span>你有 {todayPlan.overdueCount} 项今日任务已过计划时间仍未完成。</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPlanTab('tomorrow')
+                    setSearchParams({ tab: 'tomorrow' })
+                  }}
+                  className="underline cursor-pointer font-bold"
                 >
-                  <div className="flex items-start gap-2.5 min-w-0 flex-1">
-                    <button
-                      type="button"
-                      disabled={togglingTaskId === task.id}
-                      onClick={() => void handleTogglePlanTask(task)}
-                      aria-label={task.completed ? '标记为未完成' : '标记为已完成'}
-                      className="mt-0.5 w-5 h-5 rounded flex items-center justify-center shrink-0 cursor-pointer transition"
-                      style={{
-                        backgroundColor: task.completed ? 'var(--success)' : 'var(--bg-surface)',
-                        color: '#fff',
-                        border: '1.5px solid var(--border-color)',
-                      }}
-                    >
-                      {task.completed && <Check className="w-3.5 h-3.5" />}
-                    </button>
+                  顺延到明天 →
+                </button>
+              </div>
+            )}
+
+            {plan?.goalTitle && plan.enabled && (
+              <div className="text-xs" style={{ color: 'var(--text-secondary)' }}>
+                当前目标：<b style={{ color: 'var(--text-primary)' }}>{plan.goalTitle}</b>
+              </div>
+            )}
+
+            {!plan?.enabled || !todayPlan ? (
+              <div className="dt-panel-alt p-4 text-xs flex flex-wrap items-center justify-between gap-2">
+                <span style={{ color: 'var(--text-secondary)' }}>
+                  还没开启日程计划，你可以直接点下方「+ 添加今日任务」，或去「规划明天 / 完整日程」配置提醒时间。
+                </span>
+              </div>
+            ) : todayPlan.isRestDay && todayPlan.tasks.length === 0 ? (
+              <div className="dt-panel-alt p-4 text-xs flex flex-wrap items-center justify-between gap-2">
+                <span style={{ color: 'var(--text-secondary)' }}>
+                  今天设为休息日，好好放松恢复精力；也可以临时加一条任务或直接规划明天。
+                </span>
+              </div>
+            ) : todayPlan.tasks.length === 0 ? (
+              <div className="dt-panel-alt p-4 text-xs" style={{ color: 'var(--text-secondary)' }}>
+                今天还没有编排具体任务，按 FSRS 默认队列自由推进，或点击下方添加今日任务。
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {todayPlan.tasks.map((task) => (
+                  <div
+                    key={`${task.source}-${task.id}`}
+                    className="dt-panel-alt p-3 flex flex-wrap items-center justify-between gap-3 text-xs"
+                    style={{ opacity: task.completed ? 0.72 : 1 }}
+                  >
+                    <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                      <button
+                        type="button"
+                        disabled={togglingTaskId === task.id}
+                        onClick={() => void handleTogglePlanTask(task)}
+                        aria-label={task.completed ? '标记为未完成' : '标记为已完成'}
+                        className="mt-0.5 w-5 h-5 rounded flex items-center justify-center shrink-0 cursor-pointer transition"
+                        style={{
+                          backgroundColor: task.completed ? 'var(--success)' : 'var(--bg-surface)',
+                          color: '#fff',
+                          border: '1.5px solid var(--border-color)',
+                        }}
+                      >
+                        {task.completed && <Check className="w-3.5 h-3.5" />}
+                      </button>
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {task.timeSlot && (
+                            <span
+                              className="px-1.5 py-0.5 font-mono font-bold"
+                              style={{
+                                backgroundColor: 'var(--bg-surface)',
+                                border: '1px solid var(--border-color)',
+                                borderRadius: 'var(--radius-btn)',
+                              }}
+                            >
+                              {task.timeSlot}
+                            </span>
+                          )}
+                          <span className={`font-bold text-sm ${task.completed ? 'line-through' : ''}`}>
+                            {task.title}
+                          </span>
+                          <span
+                            className="px-1.5 py-0.5 font-semibold"
+                            style={{
+                              backgroundColor: 'var(--accent-soft)',
+                              border: '1px solid var(--border-color)',
+                              borderRadius: 'var(--radius-btn)',
+                            }}
+                          >
+                            {getModeLabel(task.mode)}
+                          </span>
+                          <span
+                            className="px-1.5 py-0.5 text-[10px] font-semibold"
+                            style={{
+                              backgroundColor: 'var(--bg-surface)',
+                              color: 'var(--text-secondary)',
+                              border: '1px solid var(--border-color)',
+                              borderRadius: 'var(--radius-btn)',
+                            }}
+                          >
+                            {task.source === 'date' ? '今日临时' : '固定'}
+                          </span>
+                          {task.isOverdue && (
+                            <span
+                              className="px-1.5 py-0.5 text-[10px] font-bold"
+                              style={{
+                                backgroundColor: 'var(--danger-soft)',
+                                color: 'var(--danger)',
+                                borderRadius: 'var(--radius-btn)',
+                              }}
+                            >
+                              已过点
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2" style={{ color: 'var(--text-secondary)' }}>
+                          <span>{task.deckId ? (deckNameMap.get(task.deckId) ?? '已删除卡组') : '全部卡组'}</span>
+                          <span>· {task.targetCount} 题</span>
+                          <span>· {task.durationMinutes} 分钟</span>
+                          {task.note && <span>· {task.note}</span>}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {task.source === 'date' && (
+                        <button
+                          type="button"
+                          disabled={planBusy}
+                          onClick={() => void handleRemoveDateTask(todayKey, task.id)}
+                          className="dt-btn-secondary p-1.5"
+                          style={{ color: 'var(--danger)' }}
+                          title="删除今日临时任务"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleRunPlanTask(task)}
+                        className="dt-btn-primary px-3 py-1.5 text-xs"
+                      >
+                        去执行
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setShowAddTodayForm((v) => !v)}
+                className="dt-btn-secondary inline-flex items-center gap-1 px-3 py-1.5 text-xs font-bold"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                {showAddTodayForm ? '收起添加表单' : '添加今日任务'}
+              </button>
+              {todayPlan && todayPlan.unfinishedCount > 0 && (
+                <button
+                  type="button"
+                  disabled={planBusy}
+                  onClick={() => void handleCarryOverToTomorrow()}
+                  className="text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                  style={{ color: 'var(--accent)' }}
+                >
+                  顺延未完成到明天 ({todayPlan.unfinishedCount})
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+
+            {showAddTodayForm && (
+              <div className="dt-panel-alt p-3.5 space-y-2.5 text-xs">
+                <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                  <input
+                    value={quickTitle}
+                    onChange={(e) => setQuickTitle(e.target.value)}
+                    placeholder="任务名称（如：复习并发锁）"
+                    className="dt-input sm:col-span-2 px-3 py-1.5"
+                  />
+                  <input
+                    type="time"
+                    value={quickTime}
+                    onChange={(e) => setQuickTime(e.target.value)}
+                    className="dt-input px-2.5 py-1.5"
+                    title="计划开始时间（用于到点提醒）"
+                  />
+                  <input
+                    type="number"
+                    min={1}
+                    max={200}
+                    value={quickCount}
+                    onChange={(e) => setQuickCount(e.target.value)}
+                    placeholder="目标题数"
+                    className="dt-input px-2.5 py-1.5"
+                  />
+                  <select
+                    value={quickDeckId}
+                    onChange={(e) => setQuickDeckId(e.target.value)}
+                    className="dt-input px-2.5 py-1.5"
+                  >
+                    <option value="">全部卡组</option>
+                    {decks.map((d) => (
+                      <option key={d.id} value={d.id}>
+                        {d.name}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={quickMode}
+                    onChange={(e) => setQuickMode(e.target.value as StudyPlanMode)}
+                    className="dt-input px-2.5 py-1.5"
+                  >
+                    {PLAN_MODE_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    value={quickNote}
+                    onChange={(e) => setQuickNote(e.target.value)}
+                    placeholder="备注（可选）"
+                    className="dt-input sm:col-span-2 px-3 py-1.5"
+                  />
+                </div>
+                <button
+                  type="button"
+                  disabled={planBusy}
+                  onClick={() => void handleAddQuickDateTask(todayKey)}
+                  className="dt-btn-primary px-3.5 py-1.5 text-xs font-bold"
+                >
+                  {planBusy ? '保存中...' : '保存到今日待学'}
+                </button>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span style={{ color: 'var(--text-secondary)' }}>
+                明天（<b style={{ color: 'var(--text-primary)' }}>{tomorrowKey} {tomorrowPlan?.dayLabel ?? ''}</b>）已安排{' '}
+                <b style={{ color: 'var(--text-primary)' }}>{tomorrowPlan?.totalTasksCount ?? 0}</b> 项学习任务
+              </span>
+              {todayPlan && todayPlan.unfinishedCount > 0 && (
+                <button
+                  type="button"
+                  disabled={planBusy}
+                  onClick={() => void handleCarryOverToTomorrow()}
+                  className="dt-btn-secondary inline-flex items-center gap-1 px-3 py-1.5 text-xs font-bold"
+                >
+                  顺延今日未完成到明天（{todayPlan.unfinishedCount} 项）
+                </button>
+              )}
+            </div>
+
+            {!tomorrowPlan || tomorrowPlan.tasks.length === 0 ? (
+              <div className="dt-panel-alt p-4 text-xs" style={{ color: 'var(--text-secondary)' }}>
+                明天还没有安排任务，直接在下方添加即可（会自动开启计划与提醒）。
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {tomorrowPlan.tasks.map((task) => (
+                  <div
+                    key={`${task.source}-${task.id}`}
+                    className="dt-panel-alt p-3 flex flex-wrap items-center justify-between gap-2.5 text-xs"
+                  >
                     <div className="min-w-0 flex-1 space-y-1">
                       <div className="flex flex-wrap items-center gap-1.5">
                         {task.timeSlot && (
@@ -390,9 +783,7 @@ export function DashboardPage() {
                             {task.timeSlot}
                           </span>
                         )}
-                        <span className={`font-bold text-sm ${task.completed ? 'line-through' : ''}`}>
-                          {task.title}
-                        </span>
+                        <span className="font-bold text-sm">{task.title}</span>
                         <span
                           className="px-1.5 py-0.5 font-semibold"
                           style={{
@@ -403,43 +794,108 @@ export function DashboardPage() {
                         >
                           {getModeLabel(task.mode)}
                         </span>
+                        <span
+                          className="px-1.5 py-0.5 text-[10px] font-semibold"
+                          style={{
+                            backgroundColor: 'var(--bg-surface)',
+                            color: 'var(--text-secondary)',
+                            border: '1px solid var(--border-color)',
+                            borderRadius: 'var(--radius-btn)',
+                          }}
+                        >
+                          {task.source === 'date' ? '明日专属' : '每周固定'}
+                        </span>
                       </div>
                       <div className="flex flex-wrap items-center gap-2" style={{ color: 'var(--text-secondary)' }}>
                         <span>{task.deckId ? (deckNameMap.get(task.deckId) ?? '已删除卡组') : '全部卡组'}</span>
                         <span>· {task.targetCount} 题</span>
-                        <span>· {task.durationMinutes} 分钟</span>
                         {task.note && <span>· {task.note}</span>}
                       </div>
                     </div>
+                    {task.source === 'date' && (
+                      <button
+                        type="button"
+                        disabled={planBusy}
+                        onClick={() => void handleRemoveDateTask(tomorrowKey, task.id)}
+                        className="dt-btn-secondary p-1.5"
+                        style={{ color: 'var(--danger)' }}
+                        title="删除明日任务"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                   </div>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void handleRunPlanTask(task)}
-                    className="dt-btn-primary px-3 py-1.5 text-xs shrink-0"
-                  >
-                    去执行
-                  </button>
-                </div>
-              ))}
+                ))}
+              </div>
+            )}
+
+            <div className="dt-panel-alt p-3.5 space-y-2.5 text-xs">
+              <div className="font-bold dt-heading">+ 添加明日学习任务</div>
+              <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                <input
+                  value={quickTitle}
+                  onChange={(e) => setQuickTitle(e.target.value)}
+                  placeholder="任务名称（如：复习 Redis 持久化）"
+                  className="dt-input sm:col-span-2 px-3 py-1.5"
+                />
+                <input
+                  type="time"
+                  value={quickTime}
+                  onChange={(e) => setQuickTime(e.target.value)}
+                  className="dt-input px-2.5 py-1.5"
+                  title="计划开始时间（用于到点提醒）"
+                />
+                <input
+                  type="number"
+                  min={1}
+                  max={200}
+                  value={quickCount}
+                  onChange={(e) => setQuickCount(e.target.value)}
+                  placeholder="目标题数"
+                  className="dt-input px-2.5 py-1.5"
+                />
+                <select
+                  value={quickDeckId}
+                  onChange={(e) => setQuickDeckId(e.target.value)}
+                  className="dt-input px-2.5 py-1.5"
+                >
+                  <option value="">全部卡组</option>
+                  {decks.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.name}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={quickMode}
+                  onChange={(e) => setQuickMode(e.target.value as StudyPlanMode)}
+                  className="dt-input px-2.5 py-1.5"
+                >
+                  {PLAN_MODE_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  value={quickNote}
+                  onChange={(e) => setQuickNote(e.target.value)}
+                  placeholder="备注（可选）"
+                  className="dt-input sm:col-span-2 px-3 py-1.5"
+                />
+              </div>
+              <button
+                type="button"
+                disabled={planBusy}
+                onClick={() => void handleAddQuickDateTask(tomorrowKey)}
+                className="dt-btn-primary px-3.5 py-1.5 text-xs font-bold"
+              >
+                {planBusy ? '保存中...' : '添加到明天'}
+              </button>
             </div>
-          )}
-        </div>
-      ) : (
-        <div className="dt-panel p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-          <div className="flex items-center gap-2" style={{ color: 'var(--text-secondary)' }}>
-            <CalendarDays className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
-            <span>想自己安排周一到周日的复习科目、目标题量和倒计时？开启自定义学习计划即可。</span>
           </div>
-          <button
-            type="button"
-            onClick={() => navigate('/plan')}
-            className="dt-btn-secondary px-3 py-1.5 text-xs font-bold shrink-0"
-          >
-            去设置计划 →
-          </button>
-        </div>
-      )}
+        )}
+      </div>
 
       {/* Decks */}
       <div className="space-y-3">
